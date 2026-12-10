@@ -56,7 +56,7 @@ struct SettingsView: View {
                     }
                 }
             }
-            .contentMargins(.bottom, 90, for: .scrollContent)
+            .contentMargins(.bottom, 124, for: .scrollContent)
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .sheet(isPresented: $showRouterSwitcher) { RouterSwitcherSheet() }

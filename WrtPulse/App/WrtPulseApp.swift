@@ -4,6 +4,7 @@ import SwiftUI
 struct WrtPulseApp: App {
     @State private var store = RouterStore()
     @State private var unlocked = false
+    @State private var isTabBarCompact = false
 
     private var preferredScheme: ColorScheme? {
         switch store.activeProfile.appearance {
@@ -44,11 +45,17 @@ struct WrtPulseApp: App {
                             }
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .trackLiquidBarShrink(isCompact: $isTabBarCompact)
 
-                        LiquidGlassTabBar(selectedTab: $store.selectedTab)
+                        LiquidGlassTabBar(selectedTab: $store.selectedTab, isCompact: $isTabBarCompact)
                     }
                     .ignoresSafeArea(.keyboard, edges: .bottom)
                     .task { await store.connectAndStartPolling() }
+                    .onChange(of: store.selectedTab) { _, _ in
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                            isTabBarCompact = false
+                        }
+                    }
                 }
             }
             .environment(store)

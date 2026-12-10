@@ -1,36 +1,86 @@
 import SwiftUI
 import UIKit
 
-/// Floating iOS 26 / Liquid Glass pill tab bar with specular rim highlight & spring indicator.
+/// Tracks scroll direction cleanly across iOS 17+ ScrollViews to shrink/expand the Liquid Glass bar.
+struct ScrollDirectionDetector: ViewModifier {
+    let onScrollDown: () -> Void
+    let onScrollUp: () -> Void
+    @State private var lastDragY: CGFloat = 0
+
+    func body(content: Content) -> some View {
+        content
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 12)
+                    .onChanged { value in
+                        let dy = value.translation.height
+                        if dy < -18 {
+                            onScrollDown()
+                        } else if dy > 18 {
+                            onScrollUp()
+                        }
+                    }
+            )
+    }
+}
+
+extension View {
+    func trackLiquidBarShrink(isCompact: Binding<Bool>) -> some View {
+        modifier(
+            ScrollDirectionDetector(
+                onScrollDown: {
+                    if !isCompact.wrappedValue {
+                        withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
+                            isCompact.wrappedValue = true
+                        }
+                    }
+                },
+                onScrollUp: {
+                    if isCompact.wrappedValue {
+                        withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
+                            isCompact.wrappedValue = false
+                        }
+                    }
+                }
+            )
+        )
+    }
+}
+
+/// Floating iOS 26 / Liquid Glass pill tab bar that shrinks cleanly when scrolling down.
 struct LiquidGlassTabBar: View {
     @Binding var selectedTab: AppTab
+    @Binding var isCompact: Bool
     @Namespace private var glassNamespace
 
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: isCompact ? 2 : 4) {
             ForEach(AppTab.allCases) { tab in
                 let isSelected = selectedTab == tab
                 Button {
                     let impact = UIImpactFeedbackGenerator(style: .light)
                     impact.impactOccurred()
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.78)) {
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
                         selectedTab = tab
+                        isCompact = false
                     }
                 } label: {
-                    VStack(spacing: 3) {
+                    VStack(spacing: isCompact ? 0 : 3) {
                         Image(systemName: tab.icon)
-                            .font(.system(size: 18, weight: isSelected ? .semibold : .regular))
-                        Text(tab.title)
-                            .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
-                            .lineLimit(1)
+                            .font(.system(size: isCompact ? 15 : 18, weight: isSelected ? .semibold : .regular))
+                        if !isCompact {
+                            Text(tab.title)
+                                .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
+                                .lineLimit(1)
+                                .transition(.opacity.combined(with: .scale(scale: 0.8)))
+                        }
                     }
                     .foregroundStyle(isSelected ? .blue : .secondary)
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
+                    .padding(.vertical, isCompact ? 7 : 8)
                     .background {
                         if isSelected {
                             Capsule()
-                                .fill(.white.opacity(0.14))
+                                .fill(.white.opacity(0.15))
                                 .overlay(
                                     Capsule()
                                         .strokeBorder(
@@ -49,8 +99,8 @@ struct LiquidGlassTabBar: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
+        .padding(.horizontal, isCompact ? 10 : 8)
+        .padding(.vertical, isCompact ? 4 : 6)
         .background {
             Capsule()
                 .fill(.ultraThinMaterial)
@@ -65,9 +115,10 @@ struct LiquidGlassTabBar: View {
                             lineWidth: 1
                         )
                 )
-                .shadow(color: .black.opacity(0.45), radius: 18, x: 0, y: 10)
+                .shadow(color: .black.opacity(0.45), radius: isCompact ? 10 : 18, x: 0, y: isCompact ? 5 : 10)
         }
-        .padding(.horizontal, 14)
-        .padding(.bottom, 6)
+        .padding(.horizontal, isCompact ? 46 : 14)
+        .padding(.bottom, isCompact ? 2 : 6)
+        .opacity(isCompact ? 0.88 : 1.0)
     }
 }

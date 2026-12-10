@@ -53,6 +53,10 @@ final class RouterStore {
 
     var dnsState = AdBlockDoHState()
     var portForwards: [PortForwardRule] = []
+    var staticLeases: [StaticLeaseItem] = []
+    var processes: [RouterProcessItem] = []
+    var wanPeerDNS: Bool = false
+    var wanCustomDNS: String = ""
     var leds: [RouterLEDItem] = []
     var packages: [ApkPackage] = []
     var isLoadingPackages = false
@@ -681,6 +685,8 @@ final class RouterStore {
                 sqmConfig.overhead = Int(eth["overhead"] as? String ?? "44") ?? 44
                 sqmConfig.iqdiscOpts = eth["iqdisc_opts"] as? String ?? ""
                 sqmConfig.eqdiscOpts = eth["eqdisc_opts"] as? String ?? ""
+                sqmConfig.ingressECN = eth["ingress_ecn"] as? String ?? "ECN"
+                sqmConfig.egressECN = eth["egress_ecn"] as? String ?? "NOECN"
             }
         }
         if let initRes = try? await client.call(object: "rc", method: "list", params: ["name": "sqm"]),
@@ -703,7 +709,9 @@ final class RouterStore {
                 "linklayer": sqmConfig.linklayer,
                 "overhead": String(sqmConfig.overhead),
                 "iqdisc_opts": sqmConfig.iqdiscOpts,
-                "eqdisc_opts": sqmConfig.eqdiscOpts
+                "eqdisc_opts": sqmConfig.eqdiscOpts,
+                "ingress_ecn": sqmConfig.ingressECN,
+                "egress_ecn": sqmConfig.egressECN
             ])
             try await client.uciCommit(config: "sqm")
             _ = try? await client.call(object: "rc", method: "init", params: ["name": "sqm", "action": "restart"])
@@ -847,6 +855,35 @@ final class RouterStore {
             dnsState.blockedDomainCount = info["entries"] as? Int ?? 0
             dnsState.adblockStatusText = info["stats"] as? String ?? ""
         }
+        if let abUci = try? await client.uciGet(config: "adblock-fast") {
+            if let cfg = abUci["config"] as? [String: Any] {
+                dnsState.adblockForceDNS = (cfg["force_dns"] as? String ?? "0") == "1"
+                dnsState.adblockDNSService = cfg["dns"] as? String ?? "dnsmasq.servers"
+                if let arr = cfg["allowed_domain"] as? [String] { dnsState.allowedDomains = arr }
+                else if let s = cfg["allowed_domain"] as? String { dnsState.allowedDomains = [s] }
+                else { dnsState.allowedDomains = [] }
+
+                if let arr = cfg["blocked_domain"] as? [String] { dnsState.blockedDomains = arr }
+                else if let s = cfg["blocked_domain"] as? String { dnsState.blockedDomains = [s] }
+                else { dnsState.blockedDomains = [] }
+            }
+            var lists: [AdBlockListItem] = []
+            for (sec, val) in abUci {
+                guard let m = val as? [String: Any], (m[".type"] as? String) == "file_url" else { continue }
+                lists.append(AdBlockListItem(
+                    section: sec,
+                    name: m["name"] as? String ?? sec,
+                    url: m["url"] as? String ?? "",
+                    action: m["action"] as? String ?? "block",
+                    enabled: (m["enabled"] as? String ?? "1") != "0"
+                ))
+            }
+            dnsState.blocklists = lists.sorted {
+                if $0.enabled != $1.enabled { return $0.enabled }
+                return $0.name < $1.name
+            }
+        }
+
         if let doh = try? await client.call(object: "luci.https-dns-proxy", method: "getInitStatus", params: ["name": "https-dns-proxy"]),
            let info = doh["https-dns-proxy"] as? [String: Any] {
             dnsState.dohInstalled = true
@@ -855,13 +892,190 @@ final class RouterStore {
             dnsState.dohVersion = info["version"] as? String ?? ""
         }
         if let dohUci = try? await client.uciGet(config: "https-dns-proxy") {
-            for (_, val) in dohUci {
-                if let sec = val as? [String: Any], let url = sec["resolver_url"] as? String {
-                    dnsState.dohResolver = url
-                    break
-                }
+            if let cfg = dohUci["config"] as? [String: Any] {
+                dnsState.dohForceDNS = (cfg["force_dns"] as? String ?? "0") == "1"
+                dnsState.dohIPv4Only = (cfg["force_ip_family"] as? String ?? "4") == "4"
             }
+            var insts: [DoHInstanceItem] = []
+            for (sec, val) in dohUci {
+                guard let m = val as? [String: Any], (m[".type"] as? String) == "https-dns-proxy" else { continue }
+                insts.append(DoHInstanceItem(
+                    section: sec,
+                    resolverURL: m["resolver_url"] as? String ?? "",
+                    bootstrapDNS: m["bootstrap_dns"] as? String ?? "",
+                    listenPort: m["listen_port"] as? String ?? "5053"
+                ))
+            }
+            dnsState.dohInstances = insts.sorted { $0.listenPort < $1.listenPort }
+            dnsState.dohResolver = insts.first?.resolverURL ?? ""
         }
+    }
+
+    func toggleAdBlockList(_ item: AdBlockListItem, enabled: Bool) async {
+        do {
+            try await client.uciSet(config: "adblock-fast", section: item.section, values: ["enabled": enabled ? "1" : "0"])
+            try await client.uciCommit(config: "adblock-fast")
+            _ = try? await client.call(object: "luci.adblock-fast", method: "setInitAction", params: ["name": "adblock-fast", "action": "reload"])
+            showBanner("\(item.name) \(enabled ? "enabled" : "disabled")")
+            await loadAdBlockDoH()
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func addAdBlockList(name: String, url: String) async {
+        do {
+            _ = try await client.uciAdd(config: "adblock-fast", type: "file_url", values: [
+                "name": name, "url": url, "action": "block", "enabled": "1"
+            ])
+            try await client.uciCommit(config: "adblock-fast")
+            _ = try? await client.call(object: "luci.adblock-fast", method: "setInitAction", params: ["name": "adblock-fast", "action": "reload"])
+            showBanner("Added blocklist \(name)")
+            await loadAdBlockDoH()
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func deleteAdBlockList(_ item: AdBlockListItem) async {
+        do {
+            try await client.uciDelete(config: "adblock-fast", section: item.section)
+            try await client.uciCommit(config: "adblock-fast")
+            _ = try? await client.call(object: "luci.adblock-fast", method: "setInitAction", params: ["name": "adblock-fast", "action": "reload"])
+            showBanner("Removed \(item.name)")
+            await loadAdBlockDoH()
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func setAdBlockForceDNS(_ enabled: Bool) async {
+        do {
+            try await client.uciSet(config: "adblock-fast", section: "config", values: ["force_dns": enabled ? "1" : "0"])
+            try await client.uciCommit(config: "adblock-fast")
+            _ = try? await client.call(object: "luci.adblock-fast", method: "setInitAction", params: ["name": "adblock-fast", "action": "restart"])
+            dnsState.adblockForceDNS = enabled
+            showBanner("AdBlock Force DNS \(enabled ? "ON" : "OFF")")
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func removeAllowedDomain(_ domain: String) async {
+        do {
+            let updated = dnsState.allowedDomains.filter { $0 != domain }
+            try await client.uciSet(config: "adblock-fast", section: "config", values: ["allowed_domain": updated])
+            try await client.uciCommit(config: "adblock-fast")
+            _ = try? await client.call(object: "luci.adblock-fast", method: "setInitAction", params: ["name": "adblock-fast", "action": "reload"])
+            await loadAdBlockDoH()
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func removeBlockedDomain(_ domain: String) async {
+        do {
+            let updated = dnsState.blockedDomains.filter { $0 != domain }
+            try await client.uciSet(config: "adblock-fast", section: "config", values: ["blocked_domain": updated])
+            try await client.uciCommit(config: "adblock-fast")
+            _ = try? await client.call(object: "luci.adblock-fast", method: "setInitAction", params: ["name": "adblock-fast", "action": "reload"])
+            await loadAdBlockDoH()
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func addDoHInstance(resolverURL: String, bootstrapDNS: String) async {
+        let nextPort = String(5053 + dnsState.dohInstances.count)
+        do {
+            _ = try await client.uciAdd(config: "https-dns-proxy", type: "https-dns-proxy", values: [
+                "resolver_url": resolverURL,
+                "bootstrap_dns": bootstrapDNS,
+                "listen_port": nextPort
+            ])
+            try await client.uciCommit(config: "https-dns-proxy")
+            _ = try? await client.call(object: "luci.https-dns-proxy", method: "setInitAction", params: ["name": "https-dns-proxy", "action": "restart"])
+            showBanner("Added DoH resolver on :\(nextPort)")
+            await loadAdBlockDoH()
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func deleteDoHInstance(_ item: DoHInstanceItem) async {
+        do {
+            try await client.uciDelete(config: "https-dns-proxy", section: item.section)
+            try await client.uciCommit(config: "https-dns-proxy")
+            _ = try? await client.call(object: "luci.https-dns-proxy", method: "setInitAction", params: ["name": "https-dns-proxy", "action": "restart"])
+            showBanner("Removed DoH resolver")
+            await loadAdBlockDoH()
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func setDoHOptions(forceDNS: Bool, ipv4Only: Bool) async {
+        do {
+            try await client.uciSet(config: "https-dns-proxy", section: "config", values: [
+                "force_dns": forceDNS ? "1" : "0",
+                "force_ip_family": ipv4Only ? "4" : "auto"
+            ])
+            try await client.uciCommit(config: "https-dns-proxy")
+            _ = try? await client.call(object: "luci.https-dns-proxy", method: "setInitAction", params: ["name": "https-dns-proxy", "action": "restart"])
+            dnsState.dohForceDNS = forceDNS
+            dnsState.dohIPv4Only = ipv4Only
+            showBanner("DoH settings saved")
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    // MARK: - Static Leases, WAN DNS Editor & Process Monitor
+
+    func loadStaticLeases() async {
+        guard let dhcp = try? await client.uciGet(config: "dhcp") else { return }
+        staticLeases = dhcp.compactMap { (sec, val) -> StaticLeaseItem? in
+            guard let h = val as? [String: Any], (h[".type"] as? String) == "host" else { return nil }
+            return StaticLeaseItem(
+                section: sec,
+                name: h["name"] as? String ?? sec,
+                mac: (h["mac"] as? String ?? "").uppercased(),
+                ip: h["ip"] as? String ?? ""
+            )
+        }.sorted { $0.name < $1.name }
+    }
+
+    func addStaticLease(name: String, mac: String, ip: String) async {
+        await upsertStaticHost(mac: mac, ip: ip, name: name)
+        showBanner("Saved static lease \(name)")
+        await loadStaticLeases()
+    }
+
+    func deleteStaticLease(_ item: StaticLeaseItem) async {
+        do {
+            try await client.uciDelete(config: "dhcp", section: item.section)
+            try await client.uciCommit(config: "dhcp")
+            _ = try? await client.call(object: "rc", method: "init", params: ["name": "dnsmasq", "action": "restart"])
+            await loadStaticLeases()
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func loadWanDNSConfig() async {
+        guard let net = try? await client.uciGet(config: "network"),
+              let wan = net["wan"] as? [String: Any] else { return }
+        wanPeerDNS = (wan["peerdns"] as? String ?? "1") != "0"
+        if let arr = wan["dns"] as? [String] { wanCustomDNS = arr.joined(separator: " ") }
+        else if let s = wan["dns"] as? String { wanCustomDNS = s }
+        else { wanCustomDNS = "" }
+    }
+
+    func saveWanDNSConfig() async {
+        let servers = wanCustomDNS.split(whereSeparator: { $0 == " " || $0 == "," }).map(String.init).filter { !$0.isEmpty }
+        do {
+            try await client.uciSet(config: "network", section: "wan", values: [
+                "peerdns": wanPeerDNS ? "1" : "0",
+                "dns": servers
+            ])
+            try await client.uciCommit(config: "network")
+            _ = try? await client.execWhitelisted(command: "/sbin/ifup", params: ["wan"])
+            showBanner("WAN DNS updated")
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func loadProcesses() async {
+        guard let res = try? await client.call(object: "luci", method: "getProcessList"),
+              let list = res["result"] as? [[String: Any]] else { return }
+        processes = list.compactMap { item in
+            let pid = Int(item["PID"] as? String ?? "") ?? (item["PID"] as? Int ?? 0)
+            guard pid > 0 else { return nil }
+            let cmd = item["COMMAND"] as? String ?? ""
+            let user = item["USER"] as? String ?? ""
+            let cpu = Double((item["%CPU"] as? String ?? "0").replacingOccurrences(of: "%", with: "")) ?? 0
+            let mem = Double((item["%MEM"] as? String ?? "0").replacingOccurrences(of: "%", with: "")) ?? 0
+            return RouterProcessItem(pid: pid, user: user, command: cmd, cpuPercent: cpu, memPercent: mem)
+        }.sorted { $0.cpuPercent > $1.cpuPercent }
     }
 
     func toggleAdBlock(enable: Bool) async {

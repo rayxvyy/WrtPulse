@@ -256,23 +256,67 @@ struct SQMConfig: Equatable {
     var linklayer: String = "ethernet"
     var iqdiscOpts: String = ""
     var eqdiscOpts: String = ""
+    var ingressECN: String = "ECN"
+    var egressECN: String = "NOECN"
     var overhead: Int = 44
+}
+
+struct AdBlockListItem: Identifiable {
+    var id: String { section }
+    let section: String
+    var name: String
+    var url: String
+    var action: String
+    var enabled: Bool
+}
+
+struct DoHInstanceItem: Identifiable {
+    var id: String { section }
+    let section: String
+    var resolverURL: String
+    var bootstrapDNS: String
+    var listenPort: String
 }
 
 struct AdBlockDoHState {
     var adblockInstalled: Bool = false
     var adblockEnabled: Bool = false
     var adblockRunning: Bool = false
+    var adblockForceDNS: Bool = false
+    var adblockDNSService: String = "dnsmasq.servers"
     var adblockVersion: String = ""
     var blockedDomainCount: Int = 0
     var adblockStatusText: String = ""
+    var blocklists: [AdBlockListItem] = []
+    var allowedDomains: [String] = []
+    var blockedDomains: [String] = []
 
     var dohInstalled: Bool = false
     var dohEnabled: Bool = false
     var dohRunning: Bool = false
+    var dohForceDNS: Bool = false
+    var dohIPv4Only: Bool = true
     var dohVersion: String = ""
     var dohResolver: String = ""
+    var dohInstances: [DoHInstanceItem] = []
     var dohLatencyMs: Double = 0
+}
+
+struct StaticLeaseItem: Identifiable {
+    var id: String { section }
+    let section: String
+    let name: String
+    let mac: String
+    let ip: String
+}
+
+struct RouterProcessItem: Identifiable {
+    var id: Int { pid }
+    let pid: Int
+    let user: String
+    let command: String
+    let cpuPercent: Double
+    let memPercent: Double
 }
 
 struct PortForwardRule: Identifiable {

@@ -14,20 +14,55 @@ struct SQMView: View {
                 }
             }
 
-            Section("Bandwidth & Queue Discipline") {
-                Toggle("Enable SQM", isOn: $s.sqmConfig.enabled)
-                TextField("Interface (e.g. wan)", text: $s.sqmConfig.interface).textInputAutocapitalization(.never)
+            Section("Basic Settings") {
+                Toggle("Enable SQM Instance", isOn: $s.sqmConfig.enabled)
+                Picker("Interface", selection: $s.sqmConfig.interface) {
+                    ForEach(["wan", "pppoe-wan", "br-lan", "eth0"], id: \.self) { Text($0).tag($0) }
+                }
                 Stepper("Download: \(store.sqmConfig.downloadKbps) kbit/s", value: $s.sqmConfig.downloadKbps, in: 0...1000000, step: 500)
                 Stepper("Upload: \(store.sqmConfig.uploadKbps) kbit/s", value: $s.sqmConfig.uploadKbps, in: 0...1000000, step: 500)
-                TextField("Queue Discipline", text: $s.sqmConfig.qdisc).textInputAutocapitalization(.never)
-                TextField("Queue Script", text: $s.sqmConfig.script).textInputAutocapitalization(.never)
             }
 
-            Section("Link Layer & Per-Host Fairness") {
-                TextField("Link Layer", text: $s.sqmConfig.linklayer).textInputAutocapitalization(.never)
-                Stepper("Overhead: \(store.sqmConfig.overhead) bytes", value: $s.sqmConfig.overhead, in: 0...64)
+            Section("Queue Discipline") {
+                Picker("Queue Discipline", selection: $s.sqmConfig.qdisc) {
+                    ForEach(["cake", "fq_codel", "codel", "pie"], id: \.self) { Text($0).tag($0) }
+                }
+                Picker("Queue Setup Script", selection: $s.sqmConfig.script) {
+                    ForEach(["piece_of_cake.qos", "layer_cake.qos", "simple.qos", "simplest.qos"], id: \.self) { Text($0).tag($0) }
+                }
+                Picker("Ingress ECN", selection: $s.sqmConfig.ingressECN) {
+                    Text("ECN").tag("ECN")
+                    Text("NOECN").tag("NOECN")
+                }
+                Picker("Egress ECN", selection: $s.sqmConfig.egressECN) {
+                    Text("NOECN").tag("NOECN")
+                    Text("ECN").tag("ECN")
+                }
                 TextField("Ingress Opts", text: $s.sqmConfig.iqdiscOpts).textInputAutocapitalization(.never).autocorrectionDisabled()
                 TextField("Egress Opts", text: $s.sqmConfig.eqdiscOpts).textInputAutocapitalization(.never).autocorrectionDisabled()
+                Button("Apply Recommended Per-Host Fairness (nat dual-host)") {
+                    store.sqmConfig.qdisc = "cake"
+                    store.sqmConfig.script = "piece_of_cake.qos"
+                    store.sqmConfig.iqdiscOpts = "nat dual-dsthost"
+                    store.sqmConfig.eqdiscOpts = "nat dual-srchost"
+                }
+                .font(.caption)
+            }
+
+            Section("Link Layer Adaptation") {
+                Picker("Link Layer", selection: $s.sqmConfig.linklayer) {
+                    Text("Ethernet (Fiber/Cable/VDSL)").tag("ethernet")
+                    Text("ATM (ADSL)").tag("atm")
+                    Text("None").tag("none")
+                }
+                Stepper("Per-Packet Overhead: \(store.sqmConfig.overhead) bytes", value: $s.sqmConfig.overhead, in: 0...64)
+                HStack(spacing: 8) {
+                    Button("44 (Fiber/Eth)") { store.sqmConfig.overhead = 44 }
+                    Button("34 (PPPoE)") { store.sqmConfig.overhead = 34 }
+                    Button("22 (VDSL)") { store.sqmConfig.overhead = 22 }
+                }
+                .buttonStyle(.bordered)
+                .font(.caption2)
             }
 
             Section {
@@ -50,7 +85,9 @@ struct SQMView: View {
                 .disabled(store.isTestingSpeed)
             }
         }
+        .contentMargins(.bottom, 110, for: .scrollContent)
         .navigationTitle("SQM CAKE QoS")
         .toolbar { Button("Refresh") { Task { await store.loadSQM() } } }
+        .task { await store.loadSQM() }
     }
 }
