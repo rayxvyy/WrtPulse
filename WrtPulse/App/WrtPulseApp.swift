@@ -8,14 +8,16 @@ struct WrtPulseApp: App {
     var body: some Scene {
         WindowGroup {
             Group {
-                if store.profile.requireFaceID && !unlocked {
+                if !store.profile.isConfigured {
+                    AddRouterView(isSheet: false)
+                } else if store.profile.requireFaceID && !unlocked {
                     VStack(spacing: 18) {
                         Image(systemName: "waveform.path.ecg.rectangle.fill")
                             .font(.system(size: 64))
                             .foregroundStyle(.blue)
                         Text("WrtPulse")
                             .font(.largeTitle.bold())
-                        Text("OpenWrt 25.12 Control Center")
+                        Text("OpenWrt Control Center")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                         Button("Unlock with Face ID") {

@@ -41,6 +41,12 @@ struct SettingsView: View {
                 }
             }
             .buttonStyle(.borderedProminent)
+
+            Section {
+                Button("Remove Router & Reset", role: .destructive) {
+                    Task { await store.disconnectAndClearRouter() }
+                }
+            }
         }
         .navigationTitle("Settings")
         .onAppear {

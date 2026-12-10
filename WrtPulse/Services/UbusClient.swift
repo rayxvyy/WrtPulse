@@ -168,6 +168,9 @@ actor UbusClient {
             throw UbusError.invalidResponse
         }
         if statusCode != 0 {
+            if object == "session" && method == "login" && statusCode == 6 {
+                throw UbusError.authFailed
+            }
             throw UbusError.rpcError(statusCode, statusCode == 6 ? "Session expired" : "uBus call failed")
         }
         if resultArray.count > 1, let dict = resultArray[1] as? [String: Any] {

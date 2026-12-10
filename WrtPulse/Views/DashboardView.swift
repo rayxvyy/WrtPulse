@@ -3,6 +3,7 @@ import Charts
 
 struct DashboardView: View {
     @EnvironmentObject var store: RouterStore
+    @State private var showEditRouter = false
 
     var body: some View {
         NavigationStack {
@@ -139,11 +140,23 @@ struct DashboardView: View {
             }
             .navigationTitle("WrtPulse")
             .toolbar {
-                Button {
-                    Task { await store.connectAndStartPolling() }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        showEditRouter = true
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                    }
                 }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        Task { await store.connectAndStartPolling() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                }
+            }
+            .sheet(isPresented: $showEditRouter) {
+                AddRouterView(isSheet: true)
             }
         }
     }
@@ -154,9 +167,13 @@ struct DashboardView: View {
                 .fill(store.route == .disconnected ? .red : .green)
                 .frame(width: 10, height: 10)
             VStack(alignment: .leading, spacing: 2) {
-                Text("\(store.metrics.model) • \(store.route.rawValue)")
+                let displayTitle = !store.metrics.model.isEmpty
+                    ? store.metrics.model
+                    : (!store.profile.name.isEmpty ? store.profile.name : store.profile.lanHost)
+                Text("\(displayTitle) • \(store.route.rawValue)")
                     .font(.subheadline.bold())
-                Text("OpenWrt \(store.metrics.openwrtVersion) • Up \(store.metrics.formattedUptime)")
+                let verText = store.metrics.openwrtVersion.isEmpty ? "Connecting..." : "OpenWrt \(store.metrics.openwrtVersion)"
+                Text("\(verText) • Up \(store.metrics.formattedUptime)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
