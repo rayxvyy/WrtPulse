@@ -1,0 +1,55 @@
+name: Build WrtPulse IPA
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select latest Xcode
+        run: |
+          xcodebuild -version
+          xcode-select -p
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned Release .app for iOS
+        run: |
+          xcodebuild \
+            -project WrtPulse.xcodeproj \
+            -scheme WrtPulse \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            clean build
+
+      - name: Package WrtPulse.ipa
+        run: |
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/WrtPulse.app Payload/
+          zip -r -y WrtPulse.ipa Payload
+          ls -lh WrtPulse.ipa
+
+      - name: Upload WrtPulse.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WrtPulse-IPA
+          path: WrtPulse.ipa
+          retention-days: 30
