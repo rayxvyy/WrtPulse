@@ -3,21 +3,22 @@ import Foundation
 enum UbusError: LocalizedError {
     case invalidURL
     case authFailed
+    case accessDenied(String)
     case invalidResponse
     case rpcError(Int, String)
 
     var errorDescription: String? {
         switch self {
         case .invalidURL: return "Invalid router host or URL."
-        case .authFailed: return "Login failed. Check username and password."
+        case .authFailed: return "Invalid username or password."
+        case .accessDenied(let detail): return "Router denied access (\(detail))."
         case .invalidResponse: return "Unexpected response from router."
         case .rpcError(let code, let msg): return "uBus (\(code)): \(msg)"
         }
     }
 }
 
-/// Zero-dependency OpenWrt /ubus JSON-RPC 2.0 client.
-/// Connects over LAN first and automatically fails over to Tailscale when away from home.
+/// Native OpenWrt /ubus JSON-RPC 2.0 client using ONLY whitelisted rpcd methods.
 actor UbusClient {
     private var profile: RouterProfile
     private var password: String
@@ -32,7 +33,7 @@ actor UbusClient {
         self.password = password
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 6
-        config.timeoutIntervalForResource = 25
+        config.timeoutIntervalForResource = 30
         config.waitsForConnectivity = false
         self.session = URLSession(configuration: config)
     }
@@ -86,24 +87,26 @@ actor UbusClient {
         }
         do {
             return try await rawCall(host: activeHost, token: token, object: object, method: method, params: params)
-        } catch UbusError.rpcError(let code, _) where code == 6 {
+        } catch UbusError.accessDenied {
+            // Re-login once in case session truly expired; if still denied, propagate cleanly
             _ = try await connect()
             return try await rawCall(host: activeHost, token: token, object: object, method: method, params: params)
         }
     }
 
-    func execShell(_ script: String) async throws -> String {
+    /// Executes ONLY whitelisted binaries (e.g. /bin/ping, /usr/bin/nslookup, /sbin/wifi, /usr/libexec/package-manager-call).
+    func execWhitelisted(command: String, params: [String] = []) async throws -> String {
         let res = try await call(
             object: "file",
             method: "exec",
-            params: ["command": "/bin/sh", "params": ["-c", script]]
+            params: ["command": command, "params": params]
         )
         let stdout = res["stdout"] as? String ?? ""
         let stderr = res["stderr"] as? String ?? ""
         return stdout.isEmpty ? stderr : stdout
     }
 
-    // MARK: - UCI RPC Helpers
+    // MARK: - UCI Helpers
 
     func uciGet(config: String) async throws -> [String: Any] {
         let res = try await call(object: "uci", method: "get", params: ["config": config])
@@ -111,11 +114,16 @@ actor UbusClient {
     }
 
     func uciSet(config: String, section: String, values: [String: Any]) async throws {
-        _ = try await call(
-            object: "uci",
-            method: "set",
-            params: ["config": config, "section": section, "values": values]
-        )
+        _ = try await call(object: "uci", method: "set", params: ["config": config, "section": section, "values": values])
+    }
+
+    func uciAdd(config: String, type: String, values: [String: Any]) async throws -> String {
+        let res = try await call(object: "uci", method: "add", params: ["config": config, "type": type, "values": values])
+        return res["section"] as? String ?? ""
+    }
+
+    func uciDelete(config: String, section: String) async throws {
+        _ = try await call(object: "uci", method: "delete", params: ["config": config, "section": section])
     }
 
     func uciCommit(config: String) async throws {
@@ -162,7 +170,10 @@ actor UbusClient {
         }
 
         if let err = json["error"] as? [String: Any] {
-            throw UbusError.rpcError(err["code"] as? Int ?? -1, err["message"] as? String ?? "RPC error")
+            let code = err["code"] as? Int ?? -1
+            let msg = err["message"] as? String ?? "RPC error"
+            if code == -32002 { throw UbusError.accessDenied("\(object).\(method)") }
+            throw UbusError.rpcError(code, msg)
         }
         guard let resultArray = json["result"] as? [Any], let statusCode = resultArray.first as? Int else {
             throw UbusError.invalidResponse
@@ -171,7 +182,10 @@ actor UbusClient {
             if object == "session" && method == "login" && statusCode == 6 {
                 throw UbusError.authFailed
             }
-            throw UbusError.rpcError(statusCode, statusCode == 6 ? "Session expired" : "uBus call failed")
+            if statusCode == 6 {
+                throw UbusError.accessDenied("\(object).\(method)")
+            }
+            throw UbusError.rpcError(statusCode, "\(object).\(method) failed")
         }
         if resultArray.count > 1, let dict = resultArray[1] as? [String: Any] {
             return dict

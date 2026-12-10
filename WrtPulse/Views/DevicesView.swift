@@ -11,15 +11,16 @@ struct DevicesView: View {
         NavigationStack {
             List {
                 // Live Per-Device Data Usage Chart
-                Section("Live Device Usage (KB/s)") {
-                    if store.devices.isEmpty {
-                        Text("Waiting for device telemetry...")
+                Section("Live Wi-Fi Usage (KB/s)") {
+                    let activeDevs = store.devices.prefix(6)
+                    if activeDevs.isEmpty {
+                        Text("No connected devices reported yet.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
-                        Chart(store.devices.prefix(6)) { dev in
+                        Chart(activeDevs) { dev in
                             BarMark(
-                                x: .value("KB/s", dev.downloadKbps),
+                                x: .value("KB/s", max(0.1, dev.downloadKbps + dev.uploadKbps)),
                                 y: .value("Device", dev.name)
                             )
                             .foregroundStyle(.blue.gradient)
@@ -31,14 +32,33 @@ struct DevicesView: View {
                 // Connected Devices List
                 Section("Connected Devices (\(store.devices.count))") {
                     ForEach(store.devices) { dev in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(dev.name).font(.headline)
+                        HStack(alignment: .top, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Text(dev.name).font(.headline)
+                                    Text(dev.band)
+                                        .font(.caption2.bold())
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background((dev.band == "5 GHz" ? Color.blue : Color.teal).opacity(0.18), in: Capsule())
+                                        .foregroundStyle(dev.band == "5 GHz" ? .blue : .teal)
+                                }
                                 Text("\(dev.ip) • \(dev.mac)")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
-                                Text(String(format: "↓ %.0f KB/s  ↑ %.0f KB/s  •  %.1f MB", dev.downloadKbps, dev.uploadKbps, dev.totalSessionMB))
-                                    .font(.caption2)
+                                HStack(spacing: 10) {
+                                    if let sig = dev.signalDbm {
+                                        Label("\(sig) dBm", systemImage: "wifi")
+                                    }
+                                    if let rate = dev.bitrateMbps, rate > 0 {
+                                        Text(String(format: "%.0f Mbps", rate))
+                                    }
+                                }
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+
+                                Text(String(format: "↓ %.0f KB/s  ↑ %.0f KB/s  •  %.1f MB total", dev.downloadKbps, dev.uploadKbps, dev.totalMB))
+                                    .font(.caption2.bold())
                                     .foregroundStyle(.blue)
                             }
                             Spacer()
@@ -47,7 +67,9 @@ struct DevicesView: View {
                             }
                             .buttonStyle(.bordered)
                             .tint(dev.isBlocked ? .green : .red)
+                            .font(.caption)
                         }
+                        .padding(.vertical, 2)
                     }
                 }
             }
