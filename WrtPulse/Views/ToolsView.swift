@@ -5,25 +5,35 @@ struct ToolsView: View {
     @State private var pkgSearch = ""
     @State private var newPkgName = ""
     @State private var uciConfigName = "network"
-    @State private var cmdInput = ""
-    @State private var diagHost = "1.1.1.1"
+    @State private var diagHost = ""
     @State private var logSearch = ""
 
     var body: some View {
         NavigationStack {
             List {
-                // OpenWrt 25.12 Native APK Package Manager
-                Section("OpenWrt 25.12 APK Packages (\(store.metrics.overlayFreeKB / 1024) MB free)") {
+                // Native OpenWrt 25.12 Package Manager (/usr/libexec/package-manager-call)
+                Section("Package Manager (\(String(format: "%.1f MB", store.metrics.overlayFreeMB)) free)") {
                     HStack {
-                        TextField("Package (e.g. tailscale)", text: $newPkgName)
+                        TextField("Package name (e.g. tailscale)", text: $newPkgName)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                         Button("Install") {
-                            let name = newPkgName
+                            let pkg = newPkgName
                             newPkgName = ""
-                            Task { await store.runApkAction(install: true, packageName: name) }
+                            Task { await store.runPackageAction(action: "install", packageName: pkg) }
                         }
                         .buttonStyle(.borderedProminent)
+                        .disabled(store.isLoadingPackages || newPkgName.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+
+                    Button("Update Package Lists") {
+                        Task { await store.runPackageAction(action: "update") }
+                    }
+                    .disabled(store.isLoadingPackages)
+
+                    if !store.pkgActionOutput.isEmpty {
+                        Text(store.pkgActionOutput)
+                            .font(.system(.caption2, design: .monospaced))
                     }
 
                     NavigationLink("Installed Packages (\(store.packages.count))") {
@@ -31,31 +41,56 @@ struct ToolsView: View {
                             HStack {
                                 VStack(alignment: .leading) {
                                     Text(pkg.name).font(.subheadline.bold())
-                                    Text(pkg.version).font(.caption2).foregroundStyle(.secondary)
+                                    if !pkg.version.isEmpty {
+                                        Text(pkg.version).font(.caption2).foregroundStyle(.secondary)
+                                    }
                                 }
                                 Spacer()
                                 Button("Remove", role: .destructive) {
-                                    Task { await store.runApkAction(install: false, packageName: pkg.name) }
+                                    Task { await store.runPackageAction(action: "remove", packageName: pkg.name) }
                                 }
                                 .buttonStyle(.bordered)
                                 .font(.caption)
                             }
                         }
-                        .navigationTitle("APK Packages")
+                        .navigationTitle("Installed Packages")
                         .searchable(text: $pkgSearch)
                         .task { await store.loadInstalledPackages() }
                     }
                 }
 
+                // Native Service Manager (luci.getInitList + setInitAction)
+                Section("Router Services") {
+                    NavigationLink("Manage Startup Services") {
+                        List(store.services) { svc in
+                            HStack {
+                                Circle().fill(svc.running ? .green : .gray).frame(width: 8, height: 8)
+                                VStack(alignment: .leading) {
+                                    Text(svc.name).font(.subheadline.bold())
+                                    Text(svc.enabled ? "Enabled at boot" : "Disabled").font(.caption2).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("Restart") {
+                                    Task { await store.controlService(svc.name, action: "restart") }
+                                }
+                                .buttonStyle(.bordered)
+                                .font(.caption)
+                            }
+                        }
+                        .navigationTitle("Services")
+                        .task { await store.loadServices() }
+                    }
+                }
+
                 // Universal UCI Config Editor (90s Auto-Rollback)
                 Section("Universal UCI Editor (Auto-Rollback)") {
-                    Picker("Config File", selection: $uciConfigName) {
+                    Picker("Config", selection: $uciConfigName) {
                         ForEach(["network", "wireless", "firewall", "dhcp", "sqm", "adblock-fast", "https-dns-proxy", "system"], id: \.self) {
                             Text("/etc/config/\($0)").tag($0)
                         }
                     }
 
-                    NavigationLink("Open /etc/config/\(uciConfigName)") {
+                    NavigationLink("Edit /etc/config/\(uciConfigName)") {
                         List(store.uciSections) { sec in
                             Section("\(sec.sectionName) (\(sec.sectionType))") {
                                 ForEach(sec.options.keys.sorted(), id: \.self) { key in
@@ -73,73 +108,59 @@ struct ToolsView: View {
                     }
                 }
 
-                // Network Diagnostics
-                Section("Diagnostics") {
-                    HStack {
-                        TextField("Host / Domain", text: $diagHost)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                        Button("Ping") {
-                            Task { await store.runDiagnostic(command: "ping -c 4 \(diagHost)") }
-                        }
-                        .buttonStyle(.bordered)
-                        Button("DNS") {
-                            Task { await store.runDiagnostic(command: "nslookup \(diagHost) 127.0.0.1") }
-                        }
-                        .buttonStyle(.bordered)
+                // Whitelisted Network Diagnostics (Ping, DNS Lookup, Traceroute)
+                Section("Network Diagnostics") {
+                    TextField("Host or domain (e.g. google.com)", text: $diagHost)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    HStack(spacing: 8) {
+                        Button("Ping") { Task { await store.runPing(host: diagHost) } }
+                        Button("NSLookup") { Task { await store.runNslookup(host: diagHost) } }
+                        Button("Traceroute") { Task { await store.runTraceroute(host: diagHost) } }
                     }
-                    if !store.diagOutput.isEmpty {
-                        Text(store.diagOutput)
-                            .font(.system(.caption2, design: .monospaced))
+                    .buttonStyle(.bordered)
+                    .disabled(store.isRunningDiag || diagHost.trimmingCharacters(in: .whitespaces).isEmpty)
+
+                    if store.isRunningDiag {
+                        ProgressView("Running diagnostic on router...")
+                    } else if !store.diagOutput.isEmpty {
+                        ScrollView(.horizontal) {
+                            Text(store.diagOutput)
+                                .font(.system(.caption2, design: .monospaced))
+                        }
                     }
                 }
 
-                // Command Terminal & Live Logs
-                Section("Terminal & System Logs") {
-                    HStack {
-                        TextField("Run router command...", text: $cmdInput)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                        Button("Run") {
-                            let c = cmdInput
-                            cmdInput = ""
-                            Task { await store.runTerminalCommand(c) }
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                    if !store.terminalOutput.isEmpty {
-                        ScrollView {
-                            Text(store.terminalOutput)
-                                .font(.system(.caption2, design: .monospaced))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .frame(maxHeight: 160)
-                    }
-
-                    NavigationLink("Live System Logs (logread)") {
+                // Whitelisted Kernel Logs (/bin/dmesg -r)
+                Section("Logs & Settings") {
+                    NavigationLink("Kernel Logs (dmesg)") {
                         ScrollView {
                             let filtered = logSearch.isEmpty
-                                ? store.logs
-                                : store.logs.split(separator: "\n").filter { $0.localizedCaseInsensitiveContains(logSearch) }.joined(separator: "\n")
-                            Text(filtered)
+                                ? store.kernelLogs
+                                : store.kernelLogs.split(separator: "\n").filter { $0.localizedCaseInsensitiveContains(logSearch) }.joined(separator: "\n")
+                            Text(filtered.isEmpty ? "No logs loaded." : filtered)
                                 .font(.system(.caption2, design: .monospaced))
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding()
                         }
-                        .navigationTitle("System Logs")
+                        .navigationTitle("Kernel Logs")
                         .searchable(text: $logSearch, prompt: "Filter logs...")
-                        .toolbar { Button("Refresh") { Task { await store.refreshLogs() } } }
-                        .task { await store.refreshLogs() }
+                        .toolbar { Button("Refresh") { Task { await store.refreshKernelLogs() } } }
+                        .task { await store.refreshKernelLogs() }
                     }
-                }
 
-                Section("App & Connection") {
                     NavigationLink("Router, Tailscale & Face ID") {
                         SettingsView()
                     }
                 }
             }
             .navigationTitle("Tools")
+            .onAppear {
+                if diagHost.isEmpty {
+                    diagHost = store.metrics.primaryDnsTarget ?? "google.com"
+                }
+            }
         }
     }
 }
