@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct AddRouterView: View {
-    @EnvironmentObject var store: RouterStore
+    @Environment(RouterStore.self) private var store
     var isSheet: Bool = false
     @Environment(\.dismiss) private var dismiss
 
@@ -22,9 +22,9 @@ struct AddRouterView: View {
                         Image(systemName: "waveform.path.ecg.rectangle.fill")
                             .font(.system(size: 52))
                             .foregroundStyle(.blue)
-                        Text("Add Your OpenWrt Router")
+                        Text("Add OpenWrt Router")
                             .font(.title2.bold())
-                        Text("Enter your router's LAN IP (and optional Tailscale IP for remote access). All data is read live from your router.")
+                        Text("Enter your router's LAN IP and optional Tailscale IP. WrtPulse reads all stats natively via /ubus with zero router bloat.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
@@ -35,37 +35,25 @@ struct AddRouterView: View {
                 .listRowBackground(Color.clear)
 
                 Section("Router Address") {
-                    TextField("Nickname (optional, e.g. Home Router)", text: $routerName)
+                    TextField("Nickname (e.g. Home)", text: $routerName)
                     TextField("LAN IP (e.g. 192.168.1.1)", text: $lanHost)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                        .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                     TextField("Tailscale IP (optional, 100.x.x.x)", text: $tailscaleHost)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                        .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                     Toggle("Use HTTPS", isOn: $useHTTPS)
                 }
 
                 Section("Login Credentials") {
-                    TextField("Username", text: $username)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                    TextField("Username", text: $username).textInputAutocapitalization(.never).autocorrectionDisabled()
                     SecureField("Root Password", text: $password)
                 }
 
                 if let err = localError {
-                    Section {
-                        Text(err)
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                    }
+                    Section { Text(err).font(.caption).foregroundStyle(.red) }
                 }
 
                 Section {
-                    Button {
-                        Task { await connectRouter() }
-                    } label: {
+                    Button { Task { await connectRouter() } } label: {
                         HStack {
                             Spacer()
                             if isConnecting {
@@ -80,22 +68,10 @@ struct AddRouterView: View {
                     .disabled(isConnecting || (lanHost.trimmingCharacters(in: .whitespaces).isEmpty && tailscaleHost.trimmingCharacters(in: .whitespaces).isEmpty))
                 }
             }
-            .navigationTitle(isSheet ? "Edit Router" : "Welcome to WrtPulse")
+            .navigationTitle(isSheet ? "Add Router" : "Welcome to WrtPulse")
             .toolbar {
                 if isSheet {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button("Cancel") { dismiss() }
-                    }
-                }
-            }
-            .onAppear {
-                if store.profile.isConfigured {
-                    routerName = store.profile.name
-                    lanHost = store.profile.lanHost
-                    tailscaleHost = store.profile.tailscaleHost
-                    username = store.profile.username
-                    password = store.password
-                    useHTTPS = store.profile.useHTTPS
+                    ToolbarItem(placement: .topBarLeading) { Button("Cancel") { dismiss() } }
                 }
             }
         }
@@ -104,20 +80,19 @@ struct AddRouterView: View {
     private func connectRouter() async {
         isConnecting = true
         localError = nil
-        var newProfile = store.profile
-        newProfile.name = routerName.trimmingCharacters(in: .whitespacesAndNewlines)
-        newProfile.lanHost = lanHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        newProfile.tailscaleHost = tailscaleHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        newProfile.username = username.trimmingCharacters(in: .whitespacesAndNewlines)
-        newProfile.useHTTPS = useHTTPS
-
-        await store.saveCredentialsAndConnect(profile: newProfile, password: password)
+        let prof = RouterProfile(
+            name: routerName.trimmingCharacters(in: .whitespacesAndNewlines),
+            lanHost: lanHost.trimmingCharacters(in: .whitespacesAndNewlines),
+            tailscaleHost: tailscaleHost.trimmingCharacters(in: .whitespacesAndNewlines),
+            useHTTPS: useHTTPS,
+            username: username.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        await store.saveOrAddRouter(prof, password: password)
         isConnecting = false
-
         if store.route != .disconnected {
             if isSheet { dismiss() }
         } else {
-            localError = store.errorMessage ?? "Could not reach router. Check IP, Wi-Fi/Tailscale, and password."
+            localError = store.errorMessage ?? "Could not connect. Check IP, Wi-Fi/Tailscale, and password."
         }
     }
 }
