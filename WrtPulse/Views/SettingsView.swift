@@ -1,57 +1,114 @@
 import SwiftUI
 
 struct SettingsView: View {
-    @EnvironmentObject var store: RouterStore
-    @State private var draftProfile = RouterProfile()
-    @State private var draftPassword = ""
+    @Environment(RouterStore.self) private var store
+    @State private var showRouterSwitcher = false
+    @State private var confirmReboot = false
 
     var body: some View {
-        Form {
-            Section("Router Connection (Auto LAN → Tailscale)") {
-                TextField("Router Name", text: $draftProfile.name)
-                TextField("LAN Host (e.g. 192.168.1.1)", text: $draftProfile.lanHost)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                TextField("Tailscale IP (e.g. 100.x.x.x)", text: $draftProfile.tailscaleHost)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                Toggle("Use HTTPS", isOn: $draftProfile.useHTTPS)
-            }
+        NavigationStack {
+            List {
+                Section("General") {
+                    Toggle("Auto Refresh", isOn: Binding(
+                        get: { store.activeProfile.autoRefresh },
+                        set: { val in store.updateActiveProfileSettings { $0.autoRefresh = val } }
+                    ))
 
-            Section("Credentials (Stored in iOS Keychain)") {
-                TextField("Username", text: $draftProfile.username)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                SecureField("Root Password", text: $draftPassword)
-                Toggle("Require Face ID to Unlock", isOn: $draftProfile.requireFaceID)
-            }
+                    Picker("Refresh Interval", selection: Binding(
+                        get: { Int(store.activeProfile.pollingIntervalSeconds) },
+                        set: { val in store.updateActiveProfileSettings { $0.pollingIntervalSeconds = Double(val) } }
+                    )) {
+                        Text("2s").tag(2)
+                        Text("3s").tag(3)
+                        Text("5s").tag(5)
+                        Text("10s").tag(10)
+                    }
 
-            Section("Live Polling") {
-                Stepper(
-                    "Refresh every \(Int(draftProfile.pollingIntervalSeconds))s",
-                    value: $draftProfile.pollingIntervalSeconds,
-                    in: 2...15,
-                    step: 1
-                )
-            }
+                    Picker("Appearance", selection: Binding(
+                        get: { store.activeProfile.appearance },
+                        set: { val in store.updateActiveProfileSettings { $0.appearance = val } }
+                    )) {
+                        Text("Dark (OLED)").tag("dark")
+                        Text("Follow System").tag("system")
+                        Text("Light").tag("light")
+                    }
 
-            Button("Save & Reconnect") {
-                Task {
-                    await store.saveCredentialsAndConnect(profile: draftProfile, password: draftPassword)
+                    Toggle("Face ID Lock", isOn: Binding(
+                        get: { store.activeProfile.requireFaceID },
+                        set: { val in store.updateActiveProfileSettings { $0.requireFaceID = val } }
+                    ))
+                }
+
+                Section("Current Router") {
+                    LabeledContent("Name", value: store.activeProfile.displayName)
+                    LabeledContent("LAN Host", value: store.activeProfile.lanHost.isEmpty ? "—" : store.activeProfile.lanHost)
+                    LabeledContent("Tailscale Host", value: store.activeProfile.tailscaleHost.isEmpty ? "Not set" : store.activeProfile.tailscaleHost)
+                    LabeledContent("Route", value: store.route.rawValue)
+
+                    Button("Switch / Manage Routers (\(store.profiles.count))") {
+                        showRouterSwitcher = true
+                    }
+                }
+
+                Section("Actions") {
+                    Button("Reboot Router", role: .destructive) {
+                        confirmReboot = true
+                    }
                 }
             }
-            .buttonStyle(.borderedProminent)
-
-            Section {
-                Button("Remove Router & Reset", role: .destructive) {
-                    Task { await store.disconnectAndClearRouter() }
-                }
+            .contentMargins(.bottom, 90, for: .scrollContent)
+            .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .sheet(isPresented: $showRouterSwitcher) { RouterSwitcherSheet() }
+            .alert("Reboot Router?", isPresented: $confirmReboot) {
+                Button("Cancel", role: .cancel) {}
+                Button("Reboot", role: .destructive) { Task { await store.rebootRouter() } }
             }
         }
-        .navigationTitle("Settings")
-        .onAppear {
-            draftProfile = store.profile
-            draftPassword = store.password
+    }
+}
+
+struct RouterSwitcherSheet: View {
+    @Environment(RouterStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    @State private var showAddNew = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Saved Routers") {
+                    ForEach(store.profiles) { prof in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(prof.displayName).font(.headline)
+                                Text("\(prof.lanHost)\(prof.tailscaleHost.isEmpty ? "" : " • \(prof.tailscaleHost)")")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if prof.id == store.activeProfileId {
+                                Image(systemName: "checkmark.circle.fill").foregroundStyle(.blue)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            Task { await store.switchToRouter(prof); dismiss() }
+                        }
+                        .swipeActions {
+                            Button("Delete", role: .destructive) {
+                                Task { await store.deleteRouter(prof) }
+                            }
+                        }
+                    }
+                }
+                Section {
+                    Button { showAddNew = true } label: {
+                        Label("Add Another Router", systemImage: "plus.circle.fill")
+                    }
+                }
+            }
+            .navigationTitle("All Routers")
+            .toolbar { Button("Done") { dismiss() } }
+            .sheet(isPresented: $showAddNew) { AddRouterView(isSheet: true) }
         }
     }
 }

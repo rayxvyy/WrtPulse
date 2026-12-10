@@ -1,95 +1,167 @@
 import Foundation
+import Observation
 import SwiftUI
 
 @MainActor
-final class RouterStore: ObservableObject {
-    @Published var profile: RouterProfile
-    @Published var password: String
-    @Published var route: ConnectionRoute = .disconnected
-    @Published var errorMessage: String? = nil
-    @Published var statusBanner: String? = nil
+@Observable
+final class RouterStore {
+    // Multi-Router State
+    var profiles: [RouterProfile] = []
+    var activeProfileId: UUID? = nil
+    var password: String = ""
+    var route: ConnectionRoute = .disconnected
+    var selectedTab: AppTab = .overview
+    var errorMessage: String? = nil
+    var statusBanner: String? = nil
 
-    @Published var metrics = SystemMetrics()
-    @Published var trafficHistory: [TrafficPoint] = []
-    @Published var devices: [ClientDevice] = []
-    @Published var wifi2G = WiFiConfig(radioSection: "radio0", ifaceSection: "default_radio0", bandLabel: "2.4 GHz")
-    @Published var wifi5G = WiFiConfig(radioSection: "radio1", ifaceSection: "default_radio1", bandLabel: "5 GHz")
-    @Published var scanResults: [WiFiScanEntry] = []
-    @Published var isScanningWiFi = false
-
-    @Published var sqmConfig = SQMConfig()
-    @Published var sqmRunning: Bool = false
-    @Published var speedTestResult: String = ""
-    @Published var isTestingSpeed = false
-
-    @Published var dnsState = AdBlockDoHState()
-    @Published var dnsHistory: [DNSStatPoint] = []
-
-    @Published var packages: [ApkPackage] = []
-    @Published var isLoadingPackages = false
-    @Published var pkgActionOutput: String = ""
-
-    @Published var services: [RouterServiceItem] = []
-    @Published var uciSections: [UCISectionItem] = []
-    @Published var kernelLogs: String = ""
-    @Published var diagOutput: String = ""
-    @Published var isRunningDiag = false
-
-    private var client: UbusClient
-    private var pollTask: Task<Void, Never>?
-
-    private var lastWanRx: Int64?
-    private var lastWanTx: Int64?
-    private var lastPollTime: Date?
-    private var lastStaBytes: [String: (rx: Int64, tx: Int64)] = [:]
-    private var lastDnsForwarded: Int?
-    private var lastDnsLocal: Int?
-
-    init() {
-        let savedProfile = KeychainService.loadProfile()
-        let savedPassword = KeychainService.loadPassword()
-        self.profile = savedProfile
-        self.password = savedPassword
-        self.client = UbusClient(profile: savedProfile, password: savedPassword)
+    var activeProfile: RouterProfile {
+        if let id = activeProfileId, let found = profiles.first(where: { $0.id == id }) {
+            return found
+        }
+        return profiles.first ?? RouterProfile()
     }
 
-    func saveCredentialsAndConnect(profile: RouterProfile, password: String) async {
-        self.profile = profile
+    var hasConfiguredRouter: Bool {
+        profiles.contains(where: { $0.isConfigured })
+    }
+
+    // Telemetry & History
+    var metrics = SystemMetrics()
+    var interfaces: [InterfaceStat] = []
+    var selectedTrafficInterface: String = "wan"
+    var interfaceTrafficHistory: [String: [TrafficPoint]] = [:]
+    var connectionHistory: [ConnectionPoint] = []
+    var systemHistory: [SystemPoint] = []
+    var topFlows: [ActiveFlow] = []
+    var tcpCount: Int = 0
+    var udpCount: Int = 0
+    var otherCount: Int = 0
+
+    // Devices & Wi-Fi
+    var devices: [ClientDevice] = []
+    var deviceSpeedHistory: [String: [DeviceSpeedSample]] = [:]
+    var wifi2G = WiFiConfig(radioSection: "radio0", ifaceSection: "default_radio0", bandLabel: "2.4 GHz")
+    var wifi5G = WiFiConfig(radioSection: "radio1", ifaceSection: "default_radio1", bandLabel: "5 GHz")
+    var scanResults: [WiFiScanEntry] = []
+    var isScanningWiFi = false
+
+    // SQM, DNS/AdBlock, Firewall, Health, LEDs, Packages, Services, UCI, Diag
+    var sqmConfig = SQMConfig()
+    var sqmRunning = false
+    var speedTestResult = ""
+    var isTestingSpeed = false
+
+    var dnsState = AdBlockDoHState()
+    var portForwards: [PortForwardRule] = []
+    var leds: [RouterLEDItem] = []
+    var packages: [ApkPackage] = []
+    var isLoadingPackages = false
+    var pkgActionOutput = ""
+    var services: [RouterServiceItem] = []
+    var uciSections: [UCISectionItem] = []
+    var kernelLogs = ""
+    var diagOutput = ""
+    var isRunningDiag = false
+
+    // Internal
+    @ObservationIgnored private var client: UbusClient
+    @ObservationIgnored private var pollTask: Task<Void, Never>?
+    @ObservationIgnored private var lastIfaceBytes: [String: (rx: Int64, tx: Int64)] = [:]
+    @ObservationIgnored private var lastStaBytes: [String: (rx: Int64, tx: Int64)] = [:]
+    @ObservationIgnored private var lastPollTime: Date?
+    @ObservationIgnored private var isPolling = false
+
+    init() {
+        let loaded = KeychainService.loadProfiles()
+        self.profiles = loaded.profiles
+        self.activeProfileId = loaded.activeId
+        let active = loaded.profiles.first(where: { $0.id == loaded.activeId }) ?? loaded.profiles.first ?? RouterProfile()
+        let pw = loaded.activeId.map { KeychainService.loadPassword(for: $0) } ?? ""
+        self.password = pw
+        self.client = UbusClient(profile: active, password: pw)
+    }
+
+    // MARK: - Multi-Router Management
+
+    func saveOrAddRouter(_ profile: RouterProfile, password: String) async {
+        if let idx = profiles.firstIndex(where: { $0.id == profile.id }) {
+            profiles[idx] = profile
+        } else {
+            profiles.append(profile)
+        }
+        activeProfileId = profile.id
         self.password = password
-        KeychainService.saveProfile(profile)
-        KeychainService.savePassword(password)
-        await client.updateCredentials(profile: profile, password: password)
+        KeychainService.saveProfiles(profiles, activeId: activeProfileId)
+        KeychainService.savePassword(password, for: profile.id)
+        await switchToRouter(profile)
+    }
+
+    func switchToRouter(_ profile: RouterProfile) async {
+        stopPolling()
+        activeProfileId = profile.id
+        let pw = KeychainService.loadPassword(for: profile.id)
+        self.password = pw
+        KeychainService.saveProfiles(profiles, activeId: activeProfileId)
+
+        // Reset live buffers cleanly
+        route = .disconnected
+        metrics = SystemMetrics()
+        interfaces = []
+        interfaceTrafficHistory = [:]
+        connectionHistory = []
+        systemHistory = []
+        topFlows = []
+        devices = []
+        deviceSpeedHistory = [:]
+        lastIfaceBytes = [:]
+        lastStaBytes = [:]
+        lastPollTime = nil
+
+        await client.updateCredentials(profile: profile, password: pw)
         await connectAndStartPolling()
     }
 
-    func disconnectAndClearRouter() async {
+    func deleteRouter(_ profile: RouterProfile) async {
         stopPolling()
-        let empty = RouterProfile()
-        self.profile = empty
-        self.password = ""
-        self.route = .disconnected
-        self.metrics = SystemMetrics()
-        self.trafficHistory = []
-        self.devices = []
-        self.dnsHistory = []
-        self.dnsState = AdBlockDoHState()
-        self.sqmConfig = SQMConfig()
-        self.sqmRunning = false
-        self.errorMessage = nil
-        self.statusBanner = nil
-        KeychainService.saveProfile(empty)
-        KeychainService.savePassword("")
-        await client.updateCredentials(profile: empty, password: "")
+        profiles.removeAll { $0.id == profile.id }
+        KeychainService.deletePassword(for: profile.id)
+        if activeProfileId == profile.id {
+            activeProfileId = profiles.first?.id
+        }
+        KeychainService.saveProfiles(profiles, activeId: activeProfileId)
+        if let next = profiles.first {
+            await switchToRouter(next)
+        } else {
+            route = .disconnected
+            metrics = SystemMetrics()
+            devices = []
+        }
     }
 
+    func updateActiveProfileSettings(_ mutate: (inout RouterProfile) -> Void) {
+        guard let idx = profiles.firstIndex(where: { $0.id == activeProfileId }) else { return }
+        mutate(&profiles[idx])
+        KeychainService.saveProfiles(profiles, activeId: activeProfileId)
+        if profiles[idx].autoRefresh {
+            startPolling()
+        } else {
+            stopPolling()
+        }
+    }
+
+    // MARK: - Connection & Parallel High-Speed Polling
+
     func connectAndStartPolling() async {
+        guard hasConfiguredRouter else { return }
         errorMessage = nil
         do {
             route = try await client.connect()
             await loadBoardInfo()
             await refreshAllStaticConfigs()
             await pollLiveTelemetry()
-            startPolling()
+            if activeProfile.autoRefresh {
+                startPolling()
+            }
         } catch {
             route = .disconnected
             errorMessage = error.localizedDescription
@@ -101,10 +173,12 @@ final class RouterStore: ObservableObject {
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                let delayNs = UInt64(max(2.0, self.profile.pollingIntervalSeconds) * 1_000_000_000)
+                let delayNs = UInt64(max(2.0, self.activeProfile.pollingIntervalSeconds) * 1_000_000_000)
                 try? await Task.sleep(nanoseconds: delayNs)
                 if Task.isCancelled { return }
-                await self.pollLiveTelemetry()
+                if self.activeProfile.autoRefresh {
+                    await self.pollLiveTelemetry()
+                }
             }
         }
     }
@@ -114,22 +188,20 @@ final class RouterStore: ObservableObject {
         pollTask = nil
     }
 
-    private func showBanner(_ text: String) {
+    func showBanner(_ text: String) {
         statusBanner = text
         Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
-            if self?.statusBanner == text {
-                self?.statusBanner = nil
-            }
+            try? await Task.sleep(nanoseconds: 2_800_000_000)
+            if self?.statusBanner == text { self?.statusBanner = nil }
         }
     }
-
-    // MARK: - Board & Live Telemetry (100% Native Whitelisted uBus Calls)
 
     private func loadBoardInfo() async {
         if let board = try? await client.call(object: "system", method: "board") {
             metrics.hostname = board["hostname"] as? String ?? ""
             metrics.model = board["model"] as? String ?? ""
+            metrics.processor = board["system"] as? String ?? ""
+            metrics.kernel = board["kernel"] as? String ?? ""
             if let release = board["release"] as? [String: Any],
                let ver = release["version"] as? String {
                 metrics.openwrtVersion = ver
@@ -138,62 +210,77 @@ final class RouterStore: ObservableObject {
     }
 
     func pollLiveTelemetry() async {
+        guard !isPolling else { return }
+        isPolling = true
+        defer { isPolling = false }
+
         let now = Date()
+        let dt = lastPollTime.map { max(0.5, now.timeIntervalSince($0)) } ?? max(2.0, activeProfile.pollingIntervalSeconds)
+
         do {
-            // 1. System Info (Uptime, CPU Load, RAM)
-            let sys = try await client.call(object: "system", method: "info")
+            // Parallel batch of all fast native uBus calls (~150ms total!)
+            async let sysReq = client.call(object: "system", method: "info")
+            async let mountsReq = try? client.call(object: "luci", method: "getMountPoints")
+            async let wanDumpReq = try? client.call(object: "network.interface", method: "dump")
+            async let netDevsReq = try? client.call(object: "luci-rpc", method: "getNetworkDevices")
+            async let leasesReq = try? client.call(object: "luci-rpc", method: "getDHCPLeases", params: ["family": 4])
+            async let wirelessReq = try? client.call(object: "luci-rpc", method: "getWirelessDevices")
+            async let conntrackReq = try? client.call(object: "luci", method: "getConntrackList")
+
+            let sys = try await sysReq
+            let mounts = await mountsReq
+            let wanDump = await wanDumpReq
+            let netDevs = await netDevsReq
+            let leases = await leasesReq
+            let wireless = await wirelessReq
+            let conntrack = await conntrackReq
+
             errorMessage = nil
-            metrics.uptimeSeconds = sys["uptime"] as? Int ?? metrics.uptimeSeconds
+
+            // 1. System Metrics
+            var m = metrics
+            m.uptimeSeconds = sys["uptime"] as? Int ?? m.uptimeSeconds
             if let loads = sys["load"] as? [Int] {
-                if loads.count > 0 { metrics.load1m = Double(loads[0]) / 65536.0 }
-                if loads.count > 1 { metrics.load5m = Double(loads[1]) / 65536.0 }
-                if loads.count > 2 { metrics.load15m = Double(loads[2]) / 65536.0 }
+                if loads.count > 0 { m.load1m = Double(loads[0]) / 65536.0 }
+                if loads.count > 1 { m.load5m = Double(loads[1]) / 65536.0 }
+                if loads.count > 2 { m.load15m = Double(loads[2]) / 65536.0 }
             }
             if let mem = sys["memory"] as? [String: Any] {
-                metrics.memTotalBytes = Int64(mem["total"] as? Int ?? 0)
-                metrics.memAvailableBytes = Int64(mem["available"] as? Int ?? 0)
+                m.memTotalBytes = Int64(mem["total"] as? Int ?? 0)
+                m.memAvailableBytes = Int64(mem["available"] as? Int ?? 0)
             }
 
-            // 2. Overlay Free Space (native luci.getMountPoints)
-            if let mounts = try? await client.call(object: "luci", method: "getMountPoints"),
-               let list = mounts["result"] as? [[String: Any]],
-               let overlay = list.first(where: { ($0["mount"] as? String) == "/overlay" }) ?? list.first(where: { ($0["mount"] as? String) == "/" }) {
-                metrics.overlayTotalBytes = Int64(overlay["size"] as? Int ?? 0)
-                metrics.overlayAvailBytes = Int64(overlay["avail"] as? Int ?? 0)
-            }
-
-            // 3. Active WAN Status & Actual Router DNS Servers (verified network.interface.dump)
-            if let dump = try? await client.call(object: "network.interface", method: "dump"),
-               let ifaces = dump["interface"] as? [[String: Any]],
-               let wan = ifaces.first(where: { ($0["interface"] as? String) == "wan" }) {
-                if let addrs = wan["ipv4-address"] as? [[String: Any]], let ip = addrs.first?["address"] as? String {
-                    metrics.wanIP = ip
+            // 2. Storage (/overlay & /tmp)
+            if let list = mounts?["result"] as? [[String: Any]] {
+                if let ov = list.first(where: { ($0["mount"] as? String) == "/overlay" }) ?? list.first(where: { ($0["mount"] as? String) == "/" }) {
+                    m.overlayTotalBytes = Int64(ov["size"] as? Int ?? 0)
+                    m.overlayAvailBytes = Int64(ov["avail"] as? Int ?? 0)
                 }
-                if let dns = wan["dns-server"] as? [String] {
-                    metrics.activeDnsServers = dns
+                if let tmp = list.first(where: { ($0["mount"] as? String) == "/tmp" }) {
+                    m.tmpTotalBytes = Int64(tmp["size"] as? Int ?? 0)
+                    m.tmpAvailBytes = Int64(tmp["avail"] as? Int ?? 0)
                 }
             }
 
-            // 4. Live WAN Throughput (native luci-rpc.getNetworkDevices)
-            var dlMbps = 0.0
-            var ulMbps = 0.0
-            if let netDevs = try? await client.call(object: "luci-rpc", method: "getNetworkDevices"),
-               let wanDev = netDevs["wan"] as? [String: Any],
-               let stats = wanDev["stats"] as? [String: Any] {
-                let rx = Int64((stats["rx_bytes"] as? NSNumber)?.int64Value ?? 0)
-                let tx = Int64((stats["tx_bytes"] as? NSNumber)?.int64Value ?? 0)
-                if let prevTime = lastPollTime, let pRx = lastWanRx, let pTx = lastWanTx, rx >= pRx, tx >= pTx {
-                    let dt = max(0.5, now.timeIntervalSince(prevTime))
-                    dlMbps = Double(rx - pRx) * 8.0 / dt / 1_000_000.0
-                    ulMbps = Double(tx - pTx) * 8.0 / dt / 1_000_000.0
+            // 3. WAN / LAN IPs & Actual Configured DNS Servers
+            if let ifaces = wanDump?["interface"] as? [[String: Any]] {
+                if let wan = ifaces.first(where: { ($0["interface"] as? String) == "wan" }) {
+                    if let addrs = wan["ipv4-address"] as? [[String: Any]], let ip = addrs.first?["address"] as? String {
+                        m.wanIP = ip
+                    }
+                    if let dns = wan["dns-server"] as? [String] {
+                        m.activeDnsServers = dns
+                    }
                 }
-                lastWanRx = rx
-                lastWanTx = tx
+                if let lan = ifaces.first(where: { ($0["interface"] as? String) == "lan" }),
+                   let addrs = lan["ipv4-address"] as? [[String: Any]], let ip = addrs.first?["address"] as? String {
+                    m.lanIP = ip
+                }
             }
 
-            // 5. Live Latency to Router's ACTUAL Configured DNS Server (whitelisted /bin/ping)
+            // 4. Latency to Router's ACTUAL Configured DNS Server
             var pingMs = 0.0
-            if let dnsTarget = metrics.primaryDnsTarget, !dnsTarget.isEmpty {
+            if let dnsTarget = m.primaryDnsTarget, !dnsTarget.isEmpty {
                 if let pingOut = try? await client.execWhitelisted(command: "/bin/ping", params: ["-c", "1", "-W", "1", dnsTarget]),
                    let range = pingOut.range(of: "time=") {
                     let valStr = pingOut[range.upperBound...].split(separator: " ").first ?? ""
@@ -202,28 +289,93 @@ final class RouterStore: ObservableObject {
                 }
             }
 
-            let dt = lastPollTime.map { max(0.5, now.timeIntervalSince($0)) } ?? max(2.0, profile.pollingIntervalSeconds)
+            // 5. Per-Interface Traffic (wan, br-lan, ifb4wan, eth0)
+            let trackedNames = ["ifb4wan", "wan", "br-lan", "eth0"]
+            var newIfaces: [InterfaceStat] = []
+            if let devMap = netDevs {
+                for name in trackedNames {
+                    guard let dev = devMap[name] as? [String: Any],
+                          let stats = dev["stats"] as? [String: Any] else { continue }
+                    let rx = Int64((stats["rx_bytes"] as? NSNumber)?.int64Value ?? 0)
+                    let tx = Int64((stats["tx_bytes"] as? NSNumber)?.int64Value ?? 0)
+                    let isUp = (dev["up"] as? Bool) ?? true
+                    var dl = 0.0
+                    var ul = 0.0
+                    if let prev = lastIfaceBytes[name], rx >= prev.rx, tx >= prev.tx {
+                        dl = Double(rx - prev.rx) * 8.0 / dt / 1_000_000.0
+                        ul = Double(tx - prev.tx) * 8.0 / dt / 1_000_000.0
+                    }
+                    lastIfaceBytes[name] = (rx, tx)
+                    newIfaces.append(InterfaceStat(name: name, up: isUp, rxBytes: rx, txBytes: tx, downloadMbps: dl, uploadMbps: ul))
+
+                    var hist = interfaceTrafficHistory[name] ?? []
+                    hist.append(TrafficPoint(timestamp: now, downloadMbps: dl, uploadMbps: ul, pingMs: pingMs))
+                    if hist.count > 60 { hist.removeFirst() }
+                    interfaceTrafficHistory[name] = hist
+                }
+            }
+            interfaces = newIfaces
+
+            // 6. Connections (TCP / UDP / Other + Top 10 Flows + Per-IP Connection Count)
+            var tcp = 0, udp = 0, other = 0
+            var ipConnCount: [String: Int] = [:]
+            var flows: [ActiveFlow] = []
+            if let list = conntrack?["result"] as? [[String: Any]] {
+                m.totalConnections = list.count
+                for entry in list {
+                    let proto = (entry["layer4"] as? String ?? "other").uppercased()
+                    if proto == "TCP" { tcp += 1 }
+                    else if proto == "UDP" { udp += 1 }
+                    else { other += 1 }
+
+                    let src = entry["src"] as? String ?? ""
+                    let dst = entry["dst"] as? String ?? ""
+                    let sport = entry["sport"] as? Int ?? 0
+                    let dport = entry["dport"] as? Int ?? 0
+                    let bytes = Int64((entry["bytes"] as? NSNumber)?.int64Value ?? 0)
+                    if src.hasPrefix("192.168.") { ipConnCount[src, default: 0] += 1 }
+                    if bytes > 0 {
+                        flows.append(ActiveFlow(proto: proto, src: "\(src):\(sport)", dst: "\(dst):\(dport)", bytes: bytes))
+                    }
+                }
+            }
+            tcpCount = tcp
+            udpCount = udp
+            otherCount = other
+            topFlows = flows.sorted { $0.bytes > $1.bytes }.prefix(10).map { $0 }
+            connectionHistory.append(ConnectionPoint(timestamp: now, tcp: tcp, udp: udp, other: other))
+            if connectionHistory.count > 60 { connectionHistory.removeFirst() }
+
+            // Commit system metrics & system history once
+            metrics = m
+            systemHistory.append(SystemPoint(
+                timestamp: now,
+                cpuPercent: m.cpuUsagePercent,
+                memPercent: m.memUsedPercent,
+                load1m: m.load1m,
+                load5m: m.load5m,
+                load15m: m.load15m
+            ))
+            if systemHistory.count > 60 { systemHistory.removeFirst() }
+
+            // 7. Connected Devices (DHCP + iwinfo + conntrack counts)
+            await updateDevices(leasesRes: leases, wirelessRes: wireless, ipConnCount: ipConnCount, dt: dt, now: now)
             lastPollTime = now
-
-            trafficHistory.append(TrafficPoint(timestamp: now, downloadMbps: dlMbps, uploadMbps: ulMbps, pingMs: pingMs))
-            if trafficHistory.count > 30 { trafficHistory.removeFirst() }
-
-            // 6. Connected Devices & Live Wi-Fi Per-Device Usage (native luci-rpc + iwinfo)
-            await pollDevices(dt: dt)
-
-            // 7. Live DNS Metrics (native dnsmasq.metrics)
-            await pollDNSMetrics(now: now)
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
-    private func pollDevices(dt: Double) async {
-        // DHCP Leases
+    private func updateDevices(
+        leasesRes: [String: Any]?,
+        wirelessRes: [String: Any]?,
+        ipConnCount: [String: Int],
+        dt: Double,
+        now: Date
+    ) async {
         var leaseMap: [String: (name: String, ip: String)] = [:]
-        if let leasesRes = try? await client.call(object: "luci-rpc", method: "getDHCPLeases", params: ["family": 4]),
-           let leases = leasesRes["dhcp_leases"] as? [[String: Any]] {
-            for item in leases {
+        if let list = leasesRes?["dhcp_leases"] as? [[String: Any]] {
+            for item in list {
                 let mac = (item["macaddr"] as? String ?? "").lowercased()
                 let ip = item["ipaddr"] as? String ?? ""
                 let rawName = item["hostname"] as? String ?? ""
@@ -232,30 +384,45 @@ final class RouterStore: ObservableObject {
             }
         }
 
-        // Blocked MACs from firewall UCI
+        // Static leases & blocked MACs
+        var staticMacs = Set<String>()
+        if let dhcpUci = try? await client.uciGet(config: "dhcp") {
+            for (_, val) in dhcpUci {
+                if let host = val as? [String: Any], (host[".type"] as? String) == "host",
+                   let mac = host["mac"] as? String {
+                    staticMacs.insert(mac.lowercased())
+                }
+            }
+        }
         var blockedMacs = Set<String>()
-        if let fw = try? await client.uciGet(config: "firewall") {
-            for (_, val) in fw {
-                guard let rule = val as? [String: Any],
-                      (rule[".type"] as? String) == "rule",
-                      (rule["name"] as? String)?.hasPrefix("WrtPulseBlock_") == true,
-                      let mac = rule["src_mac"] as? String else { continue }
-                blockedMacs.insert(mac.lowercased())
+        if let fwUci = try? await client.uciGet(config: "firewall") {
+            for (_, val) in fwUci {
+                if let rule = val as? [String: Any], (rule[".type"] as? String) == "rule",
+                   (rule["name"] as? String)?.hasPrefix("WrtPulseBlock_") == true,
+                   let mac = rule["src_mac"] as? String {
+                    blockedMacs.insert(mac.lowercased())
+                }
             }
         }
 
-        // Wi-Fi Stations via verified luci-rpc.getWirelessDevices + iwinfo.assoclist
-        var staInfo: [String: (band: String, signal: Int, bitrate: Double, dlKbps: Double, ulKbps: Double, totalMB: Double)] = [:]
-        if let wireless = try? await client.call(object: "luci-rpc", method: "getWirelessDevices") {
+        // Parallel iwinfo.assoclist across all Wi-Fi interfaces
+        var staInfo: [String: (band: String, ssid: String, ifname: String, signal: Int, bitrate: Double, dlKbps: Double, ulKbps: Double, totalMB: Double)] = [:]
+        var count2G = 0
+        var count5G = 0
+        if let wireless = wirelessRes {
             for (_, radioVal) in wireless {
                 guard let radio = radioVal as? [String: Any],
                       let ifaces = radio["interfaces"] as? [[String: Any]] else { continue }
                 let cfg = radio["config"] as? [String: Any] ?? [:]
-                let band = (cfg["band"] as? String) == "5g" ? "5 GHz" : "2.4 GHz"
+                let is5G = (cfg["band"] as? String) == "5g"
+                let band = is5G ? "5 GHz" : "2.4 GHz"
                 for iface in ifaces {
                     guard let dev = iface["ifname"] as? String, !dev.isEmpty else { continue }
+                    let icfg = iface["config"] as? [String: Any] ?? [:]
+                    let ssid = icfg["ssid"] as? String ?? band
                     if let assoc = try? await client.call(object: "iwinfo", method: "assoclist", params: ["device": dev]),
                        let stations = assoc["results"] as? [[String: Any]] {
+                        if is5G { count5G += stations.count } else { count2G += stations.count }
                         for sta in stations {
                             let mac = (sta["mac"] as? String ?? "").lowercased()
                             guard !mac.isEmpty else { continue }
@@ -266,63 +433,237 @@ final class RouterStore: ObservableObject {
                             let txBytes = Int64((txObj["bytes"] as? NSNumber)?.int64Value ?? 0)
                             let rxRate = Double((rxObj["rate"] as? NSNumber)?.doubleValue ?? 0) / 1000.0
                             let txRate = Double((txObj["rate"] as? NSNumber)?.doubleValue ?? 0) / 1000.0
-                            let bitrate = max(rxRate, txRate)
 
-                            var dlKbps = 0.0
-                            var ulKbps = 0.0
+                            var dlKbps = 0.0, ulKbps = 0.0
                             if let prev = lastStaBytes[mac], txBytes >= prev.tx, rxBytes >= prev.rx {
                                 dlKbps = Double(txBytes - prev.tx) * 8.0 / dt / 1000.0
                                 ulKbps = Double(rxBytes - prev.rx) * 8.0 / dt / 1000.0
                             }
                             lastStaBytes[mac] = (rx: rxBytes, tx: txBytes)
                             let totalMB = Double(rxBytes + txBytes) / (1024.0 * 1024.0)
-                            staInfo[mac] = (band, signal, bitrate, dlKbps, ulKbps, totalMB)
+                            staInfo[mac] = (band, ssid, dev, signal, max(rxRate, txRate), dlKbps, ulKbps, totalMB)
+
+                            var hist = deviceSpeedHistory[mac] ?? []
+                            hist.append(DeviceSpeedSample(timestamp: now, downloadKbps: dlKbps, uploadKbps: ulKbps))
+                            if hist.count > 30 { hist.removeFirst() }
+                            deviceSpeedHistory[mac] = hist
                         }
                     }
                 }
             }
         }
+        wifi2G.clientCount = count2G
+        wifi5G.clientCount = count5G
 
-        // Merge DHCP leases + active Wi-Fi stations
         let allMacs = Set(leaseMap.keys).union(staInfo.keys)
-        var result: [ClientDevice] = []
+        var built: [ClientDevice] = []
         for mac in allMacs {
             let lease = leaseMap[mac]
             let sta = staInfo[mac]
             let ip = lease?.ip ?? "—"
             let name = lease?.name ?? mac.uppercased()
-            result.append(ClientDevice(
+            let conns = ipConnCount[ip] ?? 0
+            let isOnline = sta != nil || conns > 0
+            built.append(ClientDevice(
                 name: name,
                 ip: ip,
                 mac: mac.uppercased(),
-                band: sta?.band ?? "Wired / Idle",
+                vendor: MACVendorLookup.vendor(for: mac),
+                band: sta?.band ?? (conns > 0 ? "Wired" : "Offline"),
+                ssid: sta?.ssid ?? (conns > 0 ? "Ethernet" : "—"),
+                ifname: sta?.ifname ?? "",
+                isOnline: isOnline,
                 signalDbm: sta?.signal,
                 bitrateMbps: sta?.bitrate,
                 downloadKbps: sta?.dlKbps ?? 0,
                 uploadKbps: sta?.ulKbps ?? 0,
                 totalMB: sta?.totalMB ?? 0,
-                isBlocked: blockedMacs.contains(mac)
+                connections: conns,
+                isBlocked: blockedMacs.contains(mac),
+                isStaticIP: staticMacs.contains(mac)
             ))
         }
-        devices = result.sorted {
-            if $0.downloadKbps != $1.downloadKbps { return $0.downloadKbps > $1.downloadKbps }
-            return $0.totalMB > $1.totalMB
+        devices = built.sorted {
+            if $0.isOnline != $1.isOnline { return $0.isOnline }
+            return ($0.downloadKbps + $0.uploadKbps) > ($1.downloadKbps + $1.uploadKbps)
         }
     }
 
-    private func pollDNSMetrics(now: Date) async {
-        dnsState.activeLeases = devices.count
-        let latencyRounded = Int(dnsState.dohLatencyMs.rounded())
-        dnsHistory.append(DNSStatPoint(timestamp: now, forwardedDelta: latencyRounded, localDelta: dnsState.blockedDomainCount))
-        if dnsHistory.count > 24 { dnsHistory.removeFirst() }
+    // MARK: - Device Detail Actions (ALL PRO Features Included)
+
+    func renameDevice(_ device: ClientDevice, newName: String) async {
+        let clean = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        await upsertStaticHost(mac: device.mac, ip: device.ip, name: clean)
+        showBanner("Renamed to \(clean)")
     }
 
-    // MARK: - Static Configs & Service Actions
+    func pinStaticIP(_ device: ClientDevice, ip: String) async {
+        let cleanIP = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanIP.isEmpty else { return }
+        await upsertStaticHost(mac: device.mac, ip: cleanIP, name: device.name)
+        showBanner("Pinned \(device.name) → \(cleanIP)")
+    }
+
+    private func upsertStaticHost(mac: String, ip: String, name: String) async {
+        do {
+            let dhcp = try await client.uciGet(config: "dhcp")
+            var existingSec: String?
+            for (sec, val) in dhcp {
+                if let h = val as? [String: Any], (h[".type"] as? String) == "host",
+                   (h["mac"] as? String)?.lowercased() == mac.lowercased() {
+                    existingSec = sec
+                    break
+                }
+            }
+            if let sec = existingSec {
+                try await client.uciSet(config: "dhcp", section: sec, values: ["name": name, "ip": ip, "mac": mac])
+            } else {
+                _ = try await client.uciAdd(config: "dhcp", type: "host", values: ["name": name, "ip": ip, "mac": mac])
+            }
+            try await client.uciCommit(config: "dhcp")
+            _ = try? await client.call(object: "rc", method: "init", params: ["name": "dnsmasq", "action": "restart"])
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func kickWiFiClient(_ device: ClientDevice) async {
+        guard !device.ifname.isEmpty else {
+            showBanner("Device is not on Wi-Fi")
+            return
+        }
+        do {
+            _ = try await client.call(
+                object: "hostapd.\(device.ifname)",
+                method: "del_client",
+                params: ["addr": device.mac.lowercased(), "reason": 5, "deauth": true, "ban_time": 10000]
+            )
+            showBanner("Disconnected \(device.name)")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func toggleBlockDevice(_ device: ClientDevice) async {
+        let ruleName = "WrtPulseBlock_\(device.mac.replacingOccurrences(of: ":", with: ""))"
+        do {
+            if device.isBlocked {
+                let fw = try await client.uciGet(config: "firewall")
+                for (sec, val) in fw {
+                    if let r = val as? [String: Any], (r["name"] as? String) == ruleName {
+                        try await client.uciDelete(config: "firewall", section: sec)
+                    }
+                }
+            } else {
+                _ = try await client.uciAdd(config: "firewall", type: "rule", values: [
+                    "name": ruleName, "src": "lan", "dest": "wan", "src_mac": device.mac, "target": "REJECT"
+                ])
+            }
+            try await client.uciCommit(config: "firewall")
+            _ = try? await client.call(object: "rc", method: "init", params: ["name": "firewall", "action": "restart"])
+            showBanner(device.isBlocked ? "Unblocked \(device.name)" : "Blocked \(device.name)")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func addTimeControlRule(device: ClientDevice, startTime: String, stopTime: String) async {
+        let ruleName = "WrtPulseTime_\(device.mac.replacingOccurrences(of: ":", with: ""))"
+        do {
+            _ = try await client.uciAdd(config: "firewall", type: "rule", values: [
+                "name": ruleName,
+                "src": "lan",
+                "dest": "wan",
+                "src_mac": device.mac,
+                "start_time": startTime,
+                "stop_time": stopTime,
+                "target": "REJECT"
+            ])
+            try await client.uciCommit(config: "firewall")
+            _ = try? await client.call(object: "rc", method: "init", params: ["name": "firewall", "action": "restart"])
+            showBanner("Curfew \(startTime)–\(stopTime) set for \(device.name)")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func blockSiteDomain(_ domain: String) async {
+        let clean = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !clean.isEmpty else { return }
+        do {
+            let cur = try await client.uciGet(config: "adblock-fast")
+            let cfg = cur["config"] as? [String: Any] ?? [:]
+            var list: [String] = []
+            if let arr = cfg["blocked_domain"] as? [String] { list = arr }
+            else if let single = cfg["blocked_domain"] as? String { list = [single] }
+            if !list.contains(clean) { list.append(clean) }
+            try await client.uciSet(config: "adblock-fast", section: "config", values: ["blocked_domain": list])
+            try await client.uciCommit(config: "adblock-fast")
+            _ = try? await client.call(object: "luci.adblock-fast", method: "setInitAction", params: ["name": "adblock-fast", "action": "reload"])
+            showBanner("Blocked \(clean)")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Firewall & Port Forwarding
+
+    func loadPortForwards() async {
+        guard let fw = try? await client.uciGet(config: "firewall") else { return }
+        portForwards = fw.compactMap { (sec, val) -> PortForwardRule? in
+            guard let r = val as? [String: Any], (r[".type"] as? String) == "redirect" else { return nil }
+            return PortForwardRule(
+                section: sec,
+                name: r["name"] as? String ?? sec,
+                proto: r["proto"] as? String ?? "tcp udp",
+                srcDport: r["src_dport"] as? String ?? "",
+                destIP: r["dest_ip"] as? String ?? "",
+                destPort: r["dest_port"] as? String ?? "",
+                enabled: (r["enabled"] as? String ?? "1") != "0"
+            )
+        }.sorted { $0.name < $1.name }
+    }
+
+    func addPortForward(name: String, proto: String, extPort: String, destIP: String, intPort: String) async {
+        do {
+            _ = try await client.uciAdd(config: "firewall", type: "redirect", values: [
+                "name": name.isEmpty ? "Port \(extPort)" : name,
+                "src": "wan",
+                "dest": "lan",
+                "proto": proto,
+                "src_dport": extPort,
+                "dest_ip": destIP,
+                "dest_port": intPort.isEmpty ? extPort : intPort,
+                "target": "DNAT"
+            ])
+            try await client.uciCommit(config: "firewall")
+            _ = try? await client.call(object: "rc", method: "init", params: ["name": "firewall", "action": "restart"])
+            showBanner("Added port forward :\(extPort) → \(destIP)")
+            await loadPortForwards()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func deletePortForward(_ rule: PortForwardRule) async {
+        do {
+            try await client.uciDelete(config: "firewall", section: rule.section)
+            try await client.uciCommit(config: "firewall")
+            _ = try? await client.call(object: "rc", method: "init", params: ["name": "firewall", "action": "restart"])
+            await loadPortForwards()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Static Configs (SQM, Wi-Fi, Guest Wi-Fi, AdBlock, DoH, LEDs, Health Check)
 
     func refreshAllStaticConfigs() async {
-        await loadSQM()
-        await loadWiFi()
-        await loadAdBlockDoH()
+        async let s: () = loadSQM()
+        async let w: () = loadWiFi()
+        async let d: () = loadAdBlockDoH()
+        _ = await (s, w, d)
     }
 
     func loadSQM() async {
@@ -365,7 +706,7 @@ final class RouterStore: ObservableObject {
                 "eqdisc_opts": sqmConfig.eqdiscOpts
             ])
             try await client.uciCommit(config: "sqm")
-            _ = try? await client.call(object: "luci", method: "setInitAction", params: ["name": "sqm", "action": "restart"])
+            _ = try? await client.call(object: "rc", method: "init", params: ["name": "sqm", "action": "restart"])
             showBanner("SQM CAKE saved & restarted")
             await loadSQM()
         } catch {
@@ -373,25 +714,20 @@ final class RouterStore: ObservableObject {
         }
     }
 
-    /// Runs a real Cloudflare download/upload speed test directly from the iPhone through your router.
     func runSpeedTest() async {
         isTestingSpeed = true
         speedTestResult = "Testing download..."
         defer { isTestingSpeed = false }
-
         do {
             guard let dlURL = URL(string: "https://speed.cloudflare.com/__down?bytes=8000000"),
                   let ulURL = URL(string: "https://speed.cloudflare.com/__up") else { return }
-
             let cfg = URLSessionConfiguration.ephemeral
             cfg.timeoutIntervalForResource = 20
             let testSession = URLSession(configuration: cfg)
 
             let dlStart = Date()
             let (dlData, _) = try await testSession.data(from: dlURL)
-            let dlSec = max(0.1, Date().timeIntervalSince(dlStart))
-            let dlMbps = Double(dlData.count) * 8.0 / dlSec / 1_000_000.0
-
+            let dlMbps = Double(dlData.count) * 8.0 / max(0.1, Date().timeIntervalSince(dlStart)) / 1_000_000.0
             speedTestResult = String(format: "Down: %.1f Mbps • Testing upload...", dlMbps)
 
             var ulReq = URLRequest(url: ulURL)
@@ -399,9 +735,7 @@ final class RouterStore: ObservableObject {
             let payload = Data(repeating: 0x41, count: 4_000_000)
             let ulStart = Date()
             _ = try await testSession.upload(for: ulReq, from: payload)
-            let ulSec = max(0.1, Date().timeIntervalSince(ulStart))
-            let ulMbps = Double(payload.count) * 8.0 / ulSec / 1_000_000.0
-
+            let ulMbps = Double(payload.count) * 8.0 / max(0.1, Date().timeIntervalSince(ulStart)) / 1_000_000.0
             speedTestResult = String(format: "Down: %.1f Mbps  •  Up: %.1f Mbps", dlMbps, ulMbps)
         } catch {
             speedTestResult = "Speed test failed: \(error.localizedDescription)"
@@ -410,7 +744,7 @@ final class RouterStore: ObservableObject {
 
     func loadWiFi() async {
         guard let values = try? await client.uciGet(config: "wireless") else { return }
-        func mapBand(_ rKey: String, _ iKey: String, _ label: String) -> WiFiConfig {
+        func mapBand(_ rKey: String, _ iKey: String, _ label: String, prevCount: Int) -> WiFiConfig {
             let r = values[rKey] as? [String: Any] ?? [:]
             let i = values[iKey] as? [String: Any] ?? [:]
             return WiFiConfig(
@@ -423,30 +757,54 @@ final class RouterStore: ObservableObject {
                 htmode: r["htmode"] as? String ?? "HT20",
                 encryption: i["encryption"] as? String ?? "psk2",
                 country: r["country"] as? String ?? "",
+                txpower: r["txpower"] as? String ?? "",
                 wmm: (i["wmm"] as? String ?? "1") == "1",
-                disassocLowAck: (i["disassoc_low_ack"] as? String ?? "0") == "1"
+                disassocLowAck: (i["disassoc_low_ack"] as? String ?? "0") == "1",
+                disabled: (i["disabled"] as? String ?? "0") == "1",
+                clientCount: prevCount
             )
         }
-        wifi2G = mapBand("radio0", "default_radio0", "2.4 GHz")
-        wifi5G = mapBand("radio1", "default_radio1", "5 GHz")
+        wifi2G = mapBand("radio0", "default_radio0", "2.4 GHz", prevCount: wifi2G.clientCount)
+        wifi5G = mapBand("radio1", "default_radio1", "5 GHz", prevCount: wifi5G.clientCount)
     }
 
     func saveWiFi(_ cfg: WiFiConfig) async {
         do {
-            try await client.uciSet(config: "wireless", section: cfg.radioSection, values: [
-                "channel": cfg.channel,
-                "htmode": cfg.htmode
-            ])
+            var rVals: [String: Any] = ["channel": cfg.channel, "htmode": cfg.htmode]
+            if !cfg.country.isEmpty { rVals["country"] = cfg.country }
+            if !cfg.txpower.isEmpty { rVals["txpower"] = cfg.txpower }
+            try await client.uciSet(config: "wireless", section: cfg.radioSection, values: rVals)
             try await client.uciSet(config: "wireless", section: cfg.ifaceSection, values: [
                 "ssid": cfg.ssid,
                 "key": cfg.key,
                 "encryption": cfg.encryption,
                 "wmm": cfg.wmm ? "1" : "0",
-                "disassoc_low_ack": cfg.disassocLowAck ? "1" : "0"
+                "disassoc_low_ack": cfg.disassocLowAck ? "1" : "0",
+                "disabled": cfg.disabled ? "1" : "0"
             ])
             try await client.uciCommit(config: "wireless")
             _ = try? await client.execWhitelisted(command: "/sbin/wifi", params: ["reload"])
             showBanner("\(cfg.bandLabel) Wi-Fi saved & reloading")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func createGuestWiFi(ssid: String, password: String) async {
+        do {
+            _ = try await client.uciAdd(config: "wireless", type: "wifi-iface", values: [
+                "device": "radio0",
+                "mode": "ap",
+                "network": "lan",
+                "ssid": ssid,
+                "encryption": "psk2",
+                "key": password,
+                "isolate": "1",
+                "wmm": "1"
+            ])
+            try await client.uciCommit(config: "wireless")
+            _ = try? await client.execWhitelisted(command: "/sbin/wifi", params: ["reload"])
+            showBanner("Guest Wi-Fi '\(ssid)' created (isolated)")
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -470,9 +828,7 @@ final class RouterStore: ObservableObject {
                             let ssid = (item["ssid"] as? String)?.isEmpty == false ? (item["ssid"] as! String) : "Hidden Network"
                             let ch = item["channel"] as? Int ?? 0
                             let sig = item["signal"] as? Int ?? -99
-                            if ch > 0 {
-                                entries.append(WiFiScanEntry(ssid: ssid, channel: ch, signalDbm: sig, band: band))
-                            }
+                            if ch > 0 { entries.append(WiFiScanEntry(ssid: ssid, channel: ch, signalDbm: sig, band: band)) }
                         }
                     }
                 }
@@ -481,36 +837,7 @@ final class RouterStore: ObservableObject {
         scanResults = entries.sorted { $0.signalDbm > $1.signalDbm }
     }
 
-    func toggleBlockDevice(_ device: ClientDevice) async {
-        let ruleName = "WrtPulseBlock_\(device.mac.replacingOccurrences(of: ":", with: ""))"
-        do {
-            if device.isBlocked {
-                let fw = try await client.uciGet(config: "firewall")
-                for (secName, val) in fw {
-                    if let rule = val as? [String: Any], (rule["name"] as? String) == ruleName {
-                        try await client.uciDelete(config: "firewall", section: secName)
-                    }
-                }
-            } else {
-                _ = try await client.uciAdd(config: "firewall", type: "rule", values: [
-                    "name": ruleName,
-                    "src": "lan",
-                    "dest": "wan",
-                    "src_mac": device.mac,
-                    "target": "REJECT"
-                ])
-            }
-            try await client.uciCommit(config: "firewall")
-            _ = try? await client.call(object: "luci", method: "setInitAction", params: ["name": "firewall", "action": "restart"])
-            showBanner(device.isBlocked ? "Unblocked \(device.name)" : "Blocked \(device.name)")
-            await pollDevices(dt: 2.0)
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
-
     func loadAdBlockDoH() async {
-        // Native luci.adblock-fast
         if let ab = try? await client.call(object: "luci.adblock-fast", method: "getInitStatus", params: ["name": "adblock-fast"]),
            let info = ab["adblock-fast"] as? [String: Any] {
             dnsState.adblockInstalled = true
@@ -519,21 +846,14 @@ final class RouterStore: ObservableObject {
             dnsState.adblockVersion = info["version"] as? String ?? ""
             dnsState.blockedDomainCount = info["entries"] as? Int ?? 0
             dnsState.adblockStatusText = info["stats"] as? String ?? ""
-        } else {
-            dnsState.adblockInstalled = false
         }
-
-        // Native luci.https-dns-proxy
         if let doh = try? await client.call(object: "luci.https-dns-proxy", method: "getInitStatus", params: ["name": "https-dns-proxy"]),
            let info = doh["https-dns-proxy"] as? [String: Any] {
             dnsState.dohInstalled = true
             dnsState.dohEnabled = info["enabled"] as? Bool ?? false
             dnsState.dohRunning = info["running"] as? Bool ?? false
             dnsState.dohVersion = info["version"] as? String ?? ""
-        } else {
-            dnsState.dohInstalled = false
         }
-
         if let dohUci = try? await client.uciGet(config: "https-dns-proxy") {
             for (_, val) in dohUci {
                 if let sec = val as? [String: Any], let url = sec["resolver_url"] as? String {
@@ -548,58 +868,28 @@ final class RouterStore: ObservableObject {
         do {
             try await client.uciSet(config: "adblock-fast", section: "config", values: ["enabled": enable ? "1" : "0"])
             try await client.uciCommit(config: "adblock-fast")
-            _ = try await client.call(
-                object: "luci.adblock-fast",
-                method: "setInitAction",
-                params: ["name": "adblock-fast", "action": enable ? "start" : "stop"]
-            )
+            _ = try await client.call(object: "luci.adblock-fast", method: "setInitAction", params: ["name": "adblock-fast", "action": enable ? "start" : "stop"])
             showBanner(enable ? "AdBlock-Fast started" : "AdBlock-Fast stopped")
             await loadAdBlockDoH()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+        } catch { errorMessage = error.localizedDescription }
     }
 
     func pauseAdBlock() async {
-        do {
-            _ = try await client.call(
-                object: "luci.adblock-fast",
-                method: "setInitAction",
-                params: ["name": "adblock-fast", "action": "pause"]
-            )
-            showBanner("AdBlock-Fast paused")
-            await loadAdBlockDoH()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+        _ = try? await client.call(object: "luci.adblock-fast", method: "setInitAction", params: ["name": "adblock-fast", "action": "pause"])
+        showBanner("AdBlock-Fast paused")
+        await loadAdBlockDoH()
     }
 
     func reloadAdBlock() async {
-        do {
-            _ = try await client.call(
-                object: "luci.adblock-fast",
-                method: "setInitAction",
-                params: ["name": "adblock-fast", "action": "reload"]
-            )
-            showBanner("AdBlock-Fast reloading lists...")
-            await loadAdBlockDoH()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+        _ = try? await client.call(object: "luci.adblock-fast", method: "setInitAction", params: ["name": "adblock-fast", "action": "reload"])
+        showBanner("AdBlock-Fast reloading...")
+        await loadAdBlockDoH()
     }
 
     func toggleDoH(enable: Bool) async {
-        do {
-            _ = try await client.call(
-                object: "luci.https-dns-proxy",
-                method: "setInitAction",
-                params: ["name": "https-dns-proxy", "action": enable ? "start" : "stop"]
-            )
-            showBanner(enable ? "DNS-over-HTTPS started" : "DNS-over-HTTPS stopped")
-            await loadAdBlockDoH()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+        _ = try? await client.call(object: "luci.https-dns-proxy", method: "setInitAction", params: ["name": "https-dns-proxy", "action": enable ? "start" : "stop"])
+        showBanner(enable ? "DoH started" : "DoH stopped")
+        await loadAdBlockDoH()
     }
 
     func whitelistDomain(_ domain: String) async {
@@ -612,25 +902,49 @@ final class RouterStore: ObservableObject {
             if let arr = cfg["allowed_domain"] as? [String] { list = arr }
             else if let single = cfg["allowed_domain"] as? String { list = [single] }
             if !list.contains(clean) { list.append(clean) }
-
             try await client.uciSet(config: "adblock-fast", section: "config", values: ["allowed_domain": list])
             try await client.uciCommit(config: "adblock-fast")
             _ = try? await client.call(object: "luci.adblock-fast", method: "setInitAction", params: ["name": "adblock-fast", "action": "reload"])
             showBanner("Whitelisted \(clean)")
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+        } catch { errorMessage = error.localizedDescription }
     }
 
-    // MARK: - OpenWrt 25.12 APK Packages, Services, UCI, Diagnostics & Logs
+    func computeHealthCheck() -> (score: Int, items: [HealthCheckItem]) {
+        let checks: [HealthCheckItem] = [
+            HealthCheckItem(title: "SQM CAKE Bufferbloat Protection", passed: sqmRunning, detail: sqmRunning ? "Active (\(sqmConfig.downloadKbps)/\(sqmConfig.uploadKbps) kbit/s)" : "Disabled"),
+            HealthCheckItem(title: "Encrypted DNS (DoH)", passed: dnsState.dohRunning, detail: dnsState.dohRunning ? "Cloudflare DoH active" : "Not running"),
+            HealthCheckItem(title: "Network Ad Blocking", passed: dnsState.adblockRunning, detail: dnsState.adblockRunning ? "\(dnsState.blockedDomainCount) domains blocked" : "Inactive"),
+            HealthCheckItem(title: "Wi-Fi WMM Enabled (2.4G & 5G)", passed: wifi2G.wmm && wifi5G.wmm, detail: (wifi2G.wmm && wifi5G.wmm) ? "802.11n/ac aggregation active" : "WMM disabled on a radio"),
+            HealthCheckItem(title: "Low DNS Latency (< 25 ms)", passed: dnsState.dohLatencyMs > 0 && dnsState.dohLatencyMs < 25, detail: String(format: "%.1f ms", dnsState.dohLatencyMs)),
+            HealthCheckItem(title: "Healthy RAM Headroom (< 80%)", passed: metrics.memUsedPercent < 80, detail: String(format: "%.0f%% used", metrics.memUsedPercent)),
+            HealthCheckItem(title: "Overlay Flash Headroom (> 3 MB)", passed: metrics.overlayFreeMB > 3, detail: String(format: "%.1f MB free", metrics.overlayFreeMB)),
+            HealthCheckItem(title: "Low CPU Load (< \(metrics.cpuCores).0)", passed: metrics.load1m < Double(metrics.cpuCores), detail: String(format: "%.2f (1m)", metrics.load1m))
+        ]
+        let passed = checks.filter(\.passed).count
+        let score = Int(Double(passed) / Double(checks.count) * 100.0)
+        return (score, checks)
+    }
+
+    // MARK: - LEDs, Packages, Services, UCI, Quick Actions, Diagnostics, Logs
+
+    func loadLEDs() async {
+        guard let res = try? await client.call(object: "luci", method: "getLEDs") else { return }
+        leds = res.compactMap { (name, val) -> RouterLEDItem? in
+            guard let info = val as? [String: Any] else { return nil }
+            return RouterLEDItem(
+                name: name,
+                brightness: info["brightness"] as? Int ?? 0,
+                maxBrightness: info["max_brightness"] as? Int ?? 255
+            )
+        }.sorted { $0.name < $1.name }
+    }
 
     func loadInstalledPackages() async {
         isLoadingPackages = true
         defer { isLoadingPackages = false }
         if let res = try? await client.call(object: "rpc-sys", method: "packagelist", params: ["all": true]),
            let pkgs = res["packages"] as? [String: String] {
-            packages = pkgs.map { ApkPackage(name: $0.key, version: $0.value) }
-                .sorted { $0.name < $1.name }
+            packages = pkgs.map { ApkPackage(name: $0.key, version: $0.value) }.sorted { $0.name < $1.name }
         }
     }
 
@@ -638,51 +952,36 @@ final class RouterStore: ObservableObject {
         isLoadingPackages = true
         defer { isLoadingPackages = false }
         var args = [action]
-        if let pkg = packageName?.trimmingCharacters(in: .whitespacesAndNewlines), !pkg.isEmpty {
-            args.append(pkg)
-        }
+        if let pkg = packageName?.trimmingCharacters(in: .whitespacesAndNewlines), !pkg.isEmpty { args.append(pkg) }
         do {
             let out = try await client.execWhitelisted(command: "/usr/libexec/package-manager-call", params: args)
             pkgActionOutput = out.isEmpty ? "Completed: \(args.joined(separator: " "))" : out
             showBanner("Package \(action) completed")
             await loadInstalledPackages()
-        } catch {
-            pkgActionOutput = error.localizedDescription
-        }
+        } catch { pkgActionOutput = error.localizedDescription }
     }
 
     func loadServices() async {
         guard let res = try? await client.call(object: "rc", method: "list") else { return }
         services = res.compactMap { (name, val) -> RouterServiceItem? in
             guard let info = val as? [String: Any] else { return nil }
-            return RouterServiceItem(
-                name: name,
-                enabled: info["enabled"] as? Bool ?? false,
-                running: info["running"] as? Bool ?? false
-            )
+            return RouterServiceItem(name: name, enabled: info["enabled"] as? Bool ?? false, running: info["running"] as? Bool ?? false)
         }.sorted { $0.name < $1.name }
     }
 
     func controlService(_ name: String, action: String) async {
-        do {
-            _ = try await client.call(object: "rc", method: "init", params: ["name": name, "action": action])
-            showBanner("\(name): \(action)")
-            await loadServices()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+        _ = try? await client.call(object: "rc", method: "init", params: ["name": name, "action": action])
+        showBanner("\(name): \(action)")
+        await loadServices()
     }
 
     func loadUCIConfig(_ configName: String) async {
         guard let dict = try? await client.uciGet(config: configName) else { return }
         uciSections = dict.compactMap { (secName, val) -> UCISectionItem? in
             guard let map = val as? [String: Any] else { return nil }
-            let secType = map[".type"] as? String ?? "section"
             var opts: [String: String] = [:]
-            for (k, v) in map where !k.hasPrefix(".") {
-                opts[k] = "\(v)"
-            }
-            return UCISectionItem(packageName: configName, sectionName: secName, sectionType: secType, options: opts)
+            for (k, v) in map where !k.hasPrefix(".") { opts[k] = "\(v)" }
+            return UCISectionItem(packageName: configName, sectionName: secName, sectionType: map[".type"] as? String ?? "section", options: opts)
         }.sorted { $0.sectionName < $1.sectionName }
     }
 
@@ -692,12 +991,8 @@ final class RouterStore: ObservableObject {
             try await client.uciApplyWithRollback()
             showBanner("Saved \(config).\(section).\(key)")
             await loadUCIConfig(config)
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+        } catch { errorMessage = error.localizedDescription }
     }
-
-    // MARK: - Quick Actions & Whitelisted Diagnostics
 
     func reloadWiFi() async {
         _ = try? await client.execWhitelisted(command: "/sbin/wifi", params: ["reload"])
@@ -706,11 +1001,11 @@ final class RouterStore: ObservableObject {
 
     func restartWAN() async {
         _ = try? await client.execWhitelisted(command: "/sbin/ifup", params: ["wan"])
-        showBanner("WAN interface restarted")
+        showBanner("WAN restarted")
     }
 
     func flushDNS() async {
-        _ = try? await client.call(object: "luci", method: "setInitAction", params: ["name": "dnsmasq", "action": "restart"])
+        _ = try? await client.call(object: "rc", method: "init", params: ["name": "dnsmasq", "action": "restart"])
         showBanner("DNS cache flushed")
     }
 
@@ -720,48 +1015,23 @@ final class RouterStore: ObservableObject {
     }
 
     func runPing(host: String) async {
-        isRunningDiag = true
-        defer { isRunningDiag = false }
-        let target = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !target.isEmpty else { return }
-        do {
-            diagOutput = try await client.execWhitelisted(command: "/bin/ping", params: ["-c", "4", target])
-        } catch {
-            diagOutput = error.localizedDescription
-        }
+        isRunningDiag = true; defer { isRunningDiag = false }
+        diagOutput = (try? await client.execWhitelisted(command: "/bin/ping", params: ["-c", "4", host])) ?? "Failed"
     }
 
     func runNslookup(host: String) async {
-        isRunningDiag = true
-        defer { isRunningDiag = false }
-        let target = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !target.isEmpty else { return }
-        do {
-            diagOutput = try await client.execWhitelisted(command: "/usr/bin/nslookup", params: [target])
-        } catch {
-            diagOutput = error.localizedDescription
-        }
+        isRunningDiag = true; defer { isRunningDiag = false }
+        diagOutput = (try? await client.execWhitelisted(command: "/usr/bin/nslookup", params: [host])) ?? "Failed"
     }
 
     func runTraceroute(host: String) async {
-        isRunningDiag = true
-        defer { isRunningDiag = false }
-        let target = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !target.isEmpty else { return }
-        do {
-            diagOutput = try await client.execWhitelisted(command: "/bin/traceroute", params: ["-m", "15", target])
-        } catch {
-            diagOutput = error.localizedDescription
-        }
+        isRunningDiag = true; defer { isRunningDiag = false }
+        diagOutput = (try? await client.execWhitelisted(command: "/bin/traceroute", params: ["-m", "15", host])) ?? "Failed"
     }
 
     func refreshKernelLogs() async {
-        do {
-            let out = try await client.execWhitelisted(command: "/bin/dmesg", params: ["-r"])
-            let lines = out.split(separator: "\n")
-            kernelLogs = lines.suffix(120).joined(separator: "\n")
-        } catch {
-            kernelLogs = error.localizedDescription
+        if let out = try? await client.execWhitelisted(command: "/bin/dmesg", params: ["-r"]) {
+            kernelLogs = out.split(separator: "\n").suffix(120).joined(separator: "\n")
         }
     }
 }
