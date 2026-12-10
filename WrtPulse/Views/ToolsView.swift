@@ -16,9 +16,15 @@ struct ToolsView: View {
             ScrollView {
                 VStack(spacing: 12) {
                     // 1. Network
-                    categoryCard(title: "Network", icon: "globe", color: .blue, count: 4, expanded: $expNetwork) {
+                    categoryCard(title: "Network", icon: "globe", color: .blue, count: 6, expanded: $expNetwork) {
                         NavigationLink { FirewallPortForwardsView() } label: {
                             serviceRow("Firewall & Port Forwarding", "NAT redirects & firewall rules", "flame.fill", .orange)
+                        }
+                        NavigationLink { StaticLeasesView() } label: {
+                            serviceRow("DHCP & Static Leases", "Pin permanent LAN IPs by MAC", "list.bullet.rectangle.fill", .indigo)
+                        }
+                        NavigationLink { WanDNSEditorView() } label: {
+                            serviceRow("WAN DNS Settings", "Custom upstream DNS & peer DNS toggle", "server.rack", .teal)
                         }
                         NavigationLink { DiagnosticsView() } label: {
                             serviceRow("Network Diagnostics", "Ping, Traceroute & NSLookup", "stethoscope", .blue)
@@ -55,12 +61,15 @@ struct ToolsView: View {
                     }
 
                     // 4. System
-                    categoryCard(title: "System", icon: "cpu", color: .cyan, count: 5, expanded: $expSystem) {
+                    categoryCard(title: "System", icon: "cpu", color: .cyan, count: 6, expanded: $expSystem) {
                         NavigationLink { PackageManagerView() } label: {
                             serviceRow("Package Manager (apk)", "Install, update & remove packages (\(String(format: "%.1f MB", store.metrics.overlayFreeMB)) free)", "shippingbox.fill", .blue)
                         }
                         NavigationLink { StartupServicesView() } label: {
                             serviceRow("Startup Services", "Start, stop & restart router daemons", "play.circle.fill", .green)
+                        }
+                        NavigationLink { ProcessMonitorView() } label: {
+                            serviceRow("Running Processes", "Live CPU & RAM per router process", "list.dash.header.rectangle", .purple)
                         }
                         NavigationLink { LEDConfigView() } label: {
                             serviceRow("LED Status", "Inspect hardware LED indicators", "lightbulb.fill", .yellow)
@@ -75,7 +84,7 @@ struct ToolsView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.top, 8)
-                .padding(.bottom, 96)
+                .padding(.bottom, 124)
             }
             .navigationTitle("Services")
             .navigationBarTitleDisplayMode(.inline)
@@ -398,5 +407,101 @@ struct KernelLogsView: View {
         .searchable(text: $query, prompt: "Filter logs...")
         .toolbar { Button("Refresh") { Task { await store.refreshKernelLogs() } } }
         .task { await store.refreshKernelLogs() }
+    }
+}
+
+struct StaticLeasesView: View {
+    @Environment(RouterStore.self) private var store
+    @State private var name = ""
+    @State private var mac = ""
+    @State private var ip = "192.168.1."
+
+    var body: some View {
+        List {
+            Section("Add Static DHCP Lease") {
+                TextField("Device Name", text: $name)
+                TextField("MAC (AA:BB:CC:DD:EE:FF)", text: $mac).textInputAutocapitalization(.characters).autocorrectionDisabled()
+                TextField("Static IP", text: $ip).keyboardType(.numbersAndPunctuation)
+                Button("Save Static Lease") {
+                    Task {
+                        await store.addStaticLease(name: name, mac: mac, ip: ip)
+                        name = ""; mac = ""
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(name.isEmpty || mac.isEmpty || ip.isEmpty)
+            }
+            Section("Saved Static Leases (\(store.staticLeases.count))") {
+                ForEach(store.staticLeases) { lease in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(lease.name).font(.subheadline.bold())
+                            Text("\(lease.ip) • \(lease.mac)").font(.caption2).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button(role: .destructive) {
+                            Task { await store.deleteStaticLease(lease) }
+                        } label: { Image(systemName: "trash") }
+                    }
+                }
+            }
+        }
+        .contentMargins(.bottom, 110, for: .scrollContent)
+        .navigationTitle("DHCP Static Leases")
+        .task { await store.loadStaticLeases() }
+    }
+}
+
+struct WanDNSEditorView: View {
+    @Environment(RouterStore.self) private var store
+
+    var body: some View {
+        @Bindable var s = store
+        Form {
+            Section("WAN Upstream DNS") {
+                Toggle("Use ISP Peer DNS", isOn: $s.wanPeerDNS)
+                TextField("Custom DNS (space-separated, e.g. 1.1.1.1 1.0.0.1)", text: $s.wanCustomDNS)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                HStack(spacing: 8) {
+                    Button("Cloudflare") { store.wanPeerDNS = false; store.wanCustomDNS = "1.1.1.1 1.0.0.1" }
+                    Button("Google") { store.wanPeerDNS = false; store.wanCustomDNS = "8.8.8.8 8.8.4.4" }
+                    Button("Quad9") { store.wanPeerDNS = false; store.wanCustomDNS = "9.9.9.9 149.112.112.112" }
+                }
+                .buttonStyle(.bordered)
+                .font(.caption2)
+                Button("Save & Apply WAN DNS") {
+                    Task { await store.saveWanDNSConfig() }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .contentMargins(.bottom, 110, for: .scrollContent)
+        .navigationTitle("WAN DNS Settings")
+        .task { await store.loadWanDNSConfig() }
+    }
+}
+
+struct ProcessMonitorView: View {
+    @Environment(RouterStore.self) private var store
+
+    var body: some View {
+        List(store.processes) { proc in
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(proc.command).font(.system(.caption, design: .monospaced)).lineLimit(1)
+                    Text("PID \(proc.pid) • \(proc.user)").font(.caption2).foregroundStyle(.secondary)
+                }
+                Spacer()
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(String(format: "CPU %.1f%%", proc.cpuPercent)).font(.caption2.bold()).foregroundStyle(.cyan)
+                    Text(String(format: "RAM %.1f%%", proc.memPercent)).font(.caption2).foregroundStyle(.purple)
+                }
+            }
+        }
+        .contentMargins(.bottom, 110, for: .scrollContent)
+        .navigationTitle("Running Processes (\(store.processes.count))")
+        .toolbar { Button("Refresh") { Task { await store.loadProcesses() } } }
+        .task { await store.loadProcesses() }
     }
 }

@@ -181,7 +181,7 @@ struct DashboardView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.top, 8)
-                .padding(.bottom, 96)
+                .padding(.bottom, 124)
             }
             .navigationTitle("Overview (\(store.activeProfile.displayName))")
             .navigationBarTitleDisplayMode(.inline)

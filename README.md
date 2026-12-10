@@ -1,42 +1,31 @@
-# WrtPulse — Native SwiftUI Control Center for OpenWrt 25.12
+# WrtPulse
 
-**WrtPulse** is a zero-dependency SwiftUI iOS 17+ app designed specifically for **OpenWrt 25.12.6** (e.g., D-Link DIR-853 A3) over **LAN (`192.168.1.1`)** and **Tailscale (`100.x.x.x`)**.
+**WrtPulse** is a native, zero-dependency **SwiftUI iOS 17+** control center for **OpenWrt 25.12** routers—built directly on OpenWrt's native `/ubus` JSON-RPC API with **zero extra router daemons or DPI sniffers**.
 
-## Features
-- **Zero Router Bloat:** Connects directly to OpenWrt's built-in `/ubus` JSON-RPC API with automatic **LAN → Tailscale** failover and **Face ID + Keychain** security.
-- **Live Dashboard:** Real-time WAN Download/Upload Swift Chart, live `1.1.1.1` Ping chart, CPU/RAM/`/overlay` gauges, service pills, quick actions, and 1-tap `.tar.gz` config backup export.
-- **Devices & Wi-Fi:** Live per-device data usage chart (KB/s + session MB via kernel `nf_conntrack_acct`), 1-tap device Block/Unblock (`firewall4`), full 2.4 GHz & 5 GHz Wi-Fi editor, **Guest Wi-Fi QR Code**, and **Nearby Channel Scanner**.
-- **SQM CAKE:** Live toggle, Download/Upload kbit/s & overhead editor, `tc -s qdisc` telemetry, and 1-tap Cloudflare speed test.
-- **DNS & AdBlock-Fast:** Live Queries vs. Blocked chart, Block % & Cache Hit %, Top Blocked Domains with 1-tap Whitelist, 1-tap **Pause AdBlock (10 min)**, and Cloudflare DoH status.
-- **Tools:** Native OpenWrt 25.12 **`apk` Package Manager** (with `/overlay` free space display), **Universal UCI Config Editor** with 90-second auto-rollback, Ping/DNS diagnostics, searchable `logread` viewer, and command terminal.
+## Major Features
+
+- **Liquid Glass Floating UI & 120fps Engine:** Built with SwiftUI `@Observable` + parallel `async let` polling and a floating Liquid Glass pill tab bar that shrinks cleanly while scrolling.
+- **Auto LAN → Tailscale Remote Access:** Seamlessly connects over local LAN (`192.168.1.1`) at home and switches to your router's Tailscale IP (`100.x.x.x`) when away, protected by **Face ID** and **iOS Keychain**.
+- **Overview Dashboard:** 2×3 tinted stat grid (CPU, Memory, Connections, Online Devices, Live Speed, and dynamic Latency to your router's configured DNS), At a Glance WAN IP/uptime, collapsible System Info, Network Ports, Wi-Fi, Storage (`/overlay` & `/tmp`), and Quick Actions.
+- **Realtime Telemetry:**
+  - **Traffic:** Per-interface live charts (`ifb4wan`, `wan`, `br-lan`, `eth0`), `1m / 5m / 15m` windows, Top Devices Right Now, and total traffic since boot.
+  - **Connections:** Live TCP / UDP / Other chart and Top 10 active flows by traffic (`conntrack`).
+  - **System:** Live CPU/Memory % and 1m/5m/15m Load charts with core-limit indicator.
+- **Connected Devices & Wi-Fi:** Sort by Speed/Connections, filter Online/Offline, MAC vendor detection, and full per-device controls (**Speed History graph**, Rename, Pin Static IP, Time Control curfew, Block Site, Port Forwarding, Kick Wi-Fi client, Block/Unblock), plus Wi-Fi Editor, **Guest Wi-Fi + QR Code**, and **Channel Analyzer**.
+- **SQM CAKE QoS:** Full bandwidth, queue discipline (`cake` / `fq_codel`), script, ECN, overhead presets, per-host fairness (`nat dual-dsthost`/`dual-srchost`), and built-in Cloudflare Speed Test.
+- **AdBlock-Fast & DNS-over-HTTPS (DoH):** Toggle/add/remove blocklists, manage Allowed & Blocked domains, Force DNS, Pause/Reload, and add/delete DoH resolvers (Cloudflare, Quad9, AdGuard, Google, or custom).
+- **Full Router Tools:** Native OpenWrt 25.12 **`apk` Package Manager**, DHCP Static Leases, WAN DNS Editor, Firewall & Port Forwarding, **8-Point Network Health Check**, Startup Services, Running Processes, Hardware LEDs, Ping/NSLookup/Traceroute Diagnostics, Kernel Logs, Universal UCI Editor (with 90s auto-rollback), and Multi-Router Switcher.
 
 ---
 
-## How to Build & Run on iPhone (Mac + Xcode 15+)
+## Install on iPhone (No Mac Required)
+1. Download **`WrtPulse.ipa`** from the [Releases](../../releases) page.
+2. Sideload onto your iPhone using **Sideloadly**, **AltStore**, or **SideStore**.
+3. Open **WrtPulse** and enter your router's LAN IP (and optional Tailscale IP), username (`root`), and password.
 
-### Option A — 1-Command with XcodeGen (Fastest)
+## Build From Source (Xcode 15+ / iOS 17+)
 ```bash
 brew install xcodegen
-cd WrtPulse
 xcodegen generate
 open WrtPulse.xcodeproj
-```
-Select your iPhone as the target, set your Apple Developer Team under **Signing & Capabilities**, and press **Cmd + R**.
-
-### Option B — Manual Xcode Setup (No XcodeGen)
-1. Open Xcode → **File → New → Project → iOS App (SwiftUI)** named **`WrtPulse`** (iOS 17.0+).
-2. Delete Xcode's template `ContentView.swift` and `WrtPulseApp.swift`.
-3. Drag the `WrtPulse/` folder (`App`, `Models`, `Services`, `ViewModels`, `Views`, `Info.plist`, `Assets.xcassets`) into your Xcode project target.
-4. Confirm **Build Settings → Info.plist File** points to `WrtPulse/Info.plist`, select your signing team, and build to your iPhone.
-
----
-
-## Optional One-Time Router Prep (For Live Per-Device Usage & Live AdBlock Charts)
-Run once over SSH on your OpenWrt router (uses in-memory counters/logs — zero flash wear):
-```sh
-grep -q 'nf_conntrack_acct' /etc/sysctl.conf || echo 'net.netfilter.nf_conntrack_acct=1' >> /etc/sysctl.conf
-sysctl -p
-uci set dhcp.@dnsmasq[0].logqueries='1'
-uci commit dhcp
-/etc/init.d/dnsmasq restart
 ```
