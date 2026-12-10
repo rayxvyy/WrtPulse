@@ -2,14 +2,20 @@ import Foundation
 
 // MARK: - Router Profile & Connection State
 
-struct RouterProfile: Codable, Equatable {
-    var name: String = "D-Link DIR-853 A3"
-    var lanHost: String = "192.168.1.1"
+struct RouterProfile: Codable, Equatable, Identifiable {
+    var id: UUID = UUID()
+    var name: String = ""
+    var lanHost: String = ""
     var tailscaleHost: String = ""
     var useHTTPS: Bool = false
     var username: String = "root"
     var pollingIntervalSeconds: Double = 3.0
-    var requireFaceID: Bool = true
+    var requireFaceID: Bool = false
+
+    var isConfigured: Bool {
+        !lanHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+        !tailscaleHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 }
 
 enum ConnectionRoute: String {
@@ -18,19 +24,19 @@ enum ConnectionRoute: String {
     case disconnected = "Offline"
 }
 
-// MARK: - System & Traffic Metrics
+// MARK: - System & Traffic Metrics (Zero Hardcoded Router Defaults)
 
 struct SystemMetrics {
-    var hostname: String = "OpenWrt"
-    var model: String = "D-Link DIR-853 A3"
-    var openwrtVersion: String = "25.12.6"
+    var hostname: String = ""
+    var model: String = ""
+    var openwrtVersion: String = ""
     var uptimeSeconds: Int = 0
     var load1m: Double = 0
     var load5m: Double = 0
     var load15m: Double = 0
-    var memTotalBytes: Int64 = 1
+    var memTotalBytes: Int64 = 0
     var memAvailableBytes: Int64 = 0
-    var overlayTotalKB: Int64 = 1
+    var overlayTotalKB: Int64 = 0
     var overlayUsedKB: Int64 = 0
     var overlayFreeKB: Int64 = 0
 
@@ -45,6 +51,7 @@ struct SystemMetrics {
     }
 
     var formattedUptime: String {
+        guard uptimeSeconds > 0 else { return "—" }
         let days = uptimeSeconds / 86400
         let hours = (uptimeSeconds % 86400) / 3600
         let mins = (uptimeSeconds % 3600) / 60
@@ -89,10 +96,10 @@ struct WiFiConfig: Equatable {
     var bandLabel: String
     var ssid: String = ""
     var key: String = ""
-    var channel: String = "6"
+    var channel: String = "auto"
     var htmode: String = "HT20"
     var encryption: String = "psk2"
-    var country: String = "US"
+    var country: String = ""
     var wmm: Bool = true
     var disassocLowAck: Bool = false
 }
@@ -109,14 +116,14 @@ struct WiFiScanEntry: Identifiable {
 
 struct SQMConfig: Equatable {
     var section: String = "eth1"
-    var enabled: Bool = true
+    var enabled: Bool = false
     var interface: String = "wan"
-    var downloadKbps: Int = 18000
-    var uploadKbps: Int = 18000
+    var downloadKbps: Int = 0
+    var uploadKbps: Int = 0
     var qdisc: String = "cake"
     var script: String = "piece_of_cake.qos"
-    var iqdiscOpts: String = "nat dual-dsthost"
-    var eqdiscOpts: String = "nat dual-srchost"
+    var iqdiscOpts: String = ""
+    var eqdiscOpts: String = ""
     var overhead: Int = 44
 }
 
@@ -140,12 +147,12 @@ struct DomainCount: Identifiable {
 }
 
 struct AdBlockDoHState {
-    var adblockEnabled: Bool = true
+    var adblockEnabled: Bool = false
     var blockedDomainCount: Int = 0
-    var dohRunning: Bool = true
-    var dohResolver: String = "https://cloudflare-dns.com/dns-query"
+    var dohRunning: Bool = false
+    var dohResolver: String = ""
     var dohLatencyMs: Double = 0
-    var dnsCacheSize: Int = 5000
+    var dnsCacheSize: Int = 0
     var totalRecentQueries: Int = 0
     var totalRecentBlocked: Int = 0
     var cacheHitQueries: Int = 0

@@ -56,6 +56,23 @@ final class RouterStore: ObservableObject {
         await connectAndStartPolling()
     }
 
+    func disconnectAndClearRouter() async {
+        stopPolling()
+        let empty = RouterProfile()
+        self.profile = empty
+        self.password = ""
+        self.route = .disconnected
+        self.metrics = SystemMetrics()
+        self.trafficHistory = []
+        self.devices = []
+        self.dnsHistory = []
+        self.errorMessage = nil
+        self.statusBanner = nil
+        KeychainService.saveProfile(empty)
+        KeychainService.savePassword("")
+        await client.updateCredentials(profile: empty, password: "")
+    }
+
     func connectAndStartPolling() async {
         errorMessage = nil
         do {
