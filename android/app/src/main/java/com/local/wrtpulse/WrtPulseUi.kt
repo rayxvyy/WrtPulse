@@ -23,6 +23,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
+import org.json.JSONArray
 import org.json.JSONObject
 
 internal val accentColors = listOf(
@@ -484,7 +485,7 @@ private fun DeviceDetail(store: RouterStore, device: RouterDevice, onClose: () -
                 Button(onClick = {
                     store.runAction {
                         val dhcp = store.getConfig("dhcp")
-                        val section = dhcp.keys().firstOrNull { dhcp.optJSONObject(it)?.optString("mac").equals(device.mac, true) }
+                        val section = dhcp.keys().asSequence().firstOrNull { dhcp.optJSONObject(it)?.optString("mac").equals(device.mac, true) }
                         val values = JSONObject().put("name", newName).put("ip", newIp).put("mac", device.mac)
                         if (section == null) store.addConfig("dhcp", "host", values) else store.setConfig("dhcp", section, values)
                         store.commitConfig("dhcp")
@@ -499,7 +500,7 @@ private fun DeviceDetail(store: RouterStore, device: RouterDevice, onClose: () -
                     store.runAction {
                         val name = "WrtPulseBlock_${device.mac.replace(":", "")}"
                         val firewall = store.getConfig("firewall")
-                        val existing = firewall.keys().firstOrNull { firewall.optJSONObject(it)?.optString("name") == name }
+                        val existing = firewall.keys().asSequence().firstOrNull { firewall.optJSONObject(it)?.optString("name") == name }
                         if (existing != null) store.deleteConfig("firewall", existing)
                         else store.addConfig("firewall", "rule", JSONObject().put("name", name).put("src", "lan").put("dest", "wan").put("src_mac", device.mac).put("target", "REJECT"))
                         store.commitConfig("firewall")

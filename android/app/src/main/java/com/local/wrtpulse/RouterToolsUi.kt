@@ -11,6 +11,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -248,8 +249,8 @@ private fun SqmScreen(store: RouterStore) {
 @Composable
 private fun WifiSettingsScreen(store: RouterStore) {
     val config = store.wifiConfig
-    val sections = remember(config) { config.entries().filter { it.value.optString(".type") == "wifi-iface" }.map { it.key to it.value } }
-    val radios = remember(config) { config.entries().filter { it.value.optString(".type") == "wifi-device" }.associate { it.value.optString("name", it.key) to it.key } }
+    val sections = remember(config) { config.jsonObjectEntries().filter { it.value.optString(".type") == "wifi-iface" }.map { it.key to it.value } }
+    val radios = remember(config) { config.jsonObjectEntries().filter { it.value.optString(".type") == "wifi-device" }.associate { it.value.optString("name", it.key) to it.key } }
     var showQr by remember { mutableStateOf<Pair<String, String>?>(null) }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         items(sections.ifEmpty { listOf("default_radio0" to JSONObject()) }, key = { it.first }) { (sectionName, wifi) ->
@@ -418,7 +419,7 @@ private fun DnsScreen(store: RouterStore) {
         }
         item {
             PulseCard("Blocklists") {
-                ab.entries().filter { it.value.optString(".type") == "file_url" }.forEach { (section, row) ->
+                ab.jsonObjectEntries().filter { it.value.optString(".type") == "file_url" }.forEach { (section, row) ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text(row.optString("name", section), fontWeight = FontWeight.SemiBold)
@@ -477,7 +478,7 @@ private fun DnsScreen(store: RouterStore) {
                         store.call("luci.https-dns-proxy", "setInitAction", JSONObject().put("name", "https-dns-proxy").put("action", "restart"))
                     }
                 }
-                doh.entries().filter { it.value.optString(".type") == "https-dns-proxy" }.forEach { (section, row) ->
+                doh.jsonObjectEntries().filter { it.value.optString(".type") == "https-dns-proxy" }.forEach { (section, row) ->
                     InfoLine(row.optString("resolver_url"), "Port ${row.optString("listen_port")}")
                     TextButton(onClick = { store.runAction {
                         store.deleteConfig("https-dns-proxy", section)
@@ -499,7 +500,7 @@ private fun DnsScreen(store: RouterStore) {
                         "Google" -> "https://dns.google/dns-query" to "8.8.8.8,8.8.4.4"
                         else -> customResolver to customBootstrap
                     }
-                    val nextPort = (5053 + doh.entries().count { it.value.optString(".type") == "https-dns-proxy" }).toString()
+                    val nextPort = (5053 + doh.jsonObjectEntries().count { it.value.optString(".type") == "https-dns-proxy" }).toString()
                     store.runAction {
                         store.addConfig("https-dns-proxy", "https-dns-proxy", JSONObject().put("resolver_url", preset.first).put("bootstrap_dns", preset.second).put("listen_port", nextPort))
                         store.commitConfig("https-dns-proxy")
@@ -559,7 +560,7 @@ private fun PortForwardScreen(store: RouterStore) {
     var ip by remember { mutableStateOf("192.168.1.") }
     var intPort by remember { mutableStateOf("") }
     var protocol by remember { mutableStateOf("tcp udp") }
-    val rows = store.portForwards?.entries()?.filter { it.value.optString(".type") == "redirect" }.orEmpty()
+    val rows = store.portForwards?.jsonObjectEntries()?.filter { it.value.optString(".type") == "redirect" }.orEmpty()
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
             PulseCard("Add Port Forward") {
@@ -597,7 +598,7 @@ private fun StaticLeaseScreen(store: RouterStore) {
     var name by remember { mutableStateOf("") }
     var mac by remember { mutableStateOf("") }
     var ip by remember { mutableStateOf("192.168.1.") }
-    val rows = store.staticLeases?.entries()?.filter { it.value.optString(".type") == "host" }.orEmpty()
+    val rows = store.staticLeases?.jsonObjectEntries()?.filter { it.value.optString(".type") == "host" }.orEmpty()
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item { PulseCard("Add Static DHCP Lease") {
             TextFieldValue("Device name", name) { name = it }
@@ -752,10 +753,10 @@ private fun PackageScreen(store: RouterStore) {
             if (output.isNotBlank()) Text(output, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
         }
         LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            items(packages.entries().sortedBy { it.key }, key = { it.key }) { (name, version) ->
+            items(packages.keys().asSequence().toList().sorted(), key = { it }) { name ->
                 PulseCard {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) { Text(name, fontWeight = FontWeight.Bold); Text(version.toString(), style = MaterialTheme.typography.bodySmall) }
+                        Column(Modifier.weight(1f)) { Text(name, fontWeight = FontWeight.Bold); Text(packages.optString(name), style = MaterialTheme.typography.bodySmall) }
                         TextButton(onClick = { store.runAction {
                             output = store.exec("/usr/libexec/package-manager-call", listOf("remove", name)); store.loadPackages()
                         } }) { Text("Remove") }
@@ -770,7 +771,7 @@ private fun PackageScreen(store: RouterStore) {
 private fun ServicesToolScreen(store: RouterStore) {
     val services = store.serviceStatus ?: JSONObject()
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(14.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-        items(services.entries().sortedBy { it.key }, key = { it.key }) { (name, item) ->
+        items(services.jsonObjectEntries().sortedBy { it.key }, key = { it.key }) { (name, item) ->
             PulseCard {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
@@ -802,7 +803,7 @@ private fun ProcessScreen(store: RouterStore) {
 private fun LedScreen(store: RouterStore) {
     val rows = store.ledList ?: JSONObject()
     Column(Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-        rows.entries().forEach { (name, led) -> PulseCard { InfoLine(name, "${led.optInt("brightness")} / ${led.optInt("max_brightness", 255)}") } }
+        rows.jsonObjectEntries().forEach { (name, led) -> PulseCard { InfoLine(name, "${led.optInt("brightness")} / ${led.optInt("max_brightness", 255)}") } }
     }
 }
 
@@ -814,10 +815,11 @@ private fun UciEditorScreen(store: RouterStore) {
         DropField("UCI config", config, configs) { config = it; store.loadConfig(it) }
         val sections = store.uciSections ?: JSONObject()
         LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            sections.entries().forEach { (section, values) ->
+            sections.jsonObjectEntries().forEach { (section, values) ->
                 item(key = "$config.$section") {
                     PulseCard("$section (${values.optString(".type", "section")})") {
-                        values.entries().filterNot { it.key.startsWith(".") }.forEach { (key, value) ->
+                        values.keys().asSequence().filterNot { it.startsWith(".") }.forEach { key ->
+                            val value = values.opt(key)
                             var edited by remember(config, section, key, value) { mutableStateOf(value.toString()) }
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 OutlinedTextField(edited, { edited = it }, Modifier.weight(1f), label = { Text(key) }, singleLine = true)
@@ -922,13 +924,13 @@ private fun wifiQr(ssid: String, password: String): Bitmap? = try {
     }
 } catch (_: Exception) { null }
 
-private fun JSONObject.entries(): List<Pair<String, JSONObject>> {
-    val result = mutableListOf<Pair<String, JSONObject>>()
+internal fun JSONObject.jsonObjectEntries(): List<Map.Entry<String, JSONObject>> {
+    val result = mutableListOf<Map.Entry<String, JSONObject>>()
     val keys = keys()
     while (keys.hasNext()) {
         val key = keys.next()
         val value = optJSONObject(key) ?: continue
-        result += key to value
+        result += java.util.AbstractMap.SimpleImmutableEntry(key, value)
     }
     return result
 }
