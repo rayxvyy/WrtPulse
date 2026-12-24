@@ -25,7 +25,7 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
-private val accentColors = listOf(
+internal val accentColors = listOf(
     androidx.compose.ui.graphics.Color(0xFF69A7FF),
     androidx.compose.ui.graphics.Color(0xFF61D8A7),
     androidx.compose.ui.graphics.Color(0xFF49D5D5),
@@ -650,7 +650,7 @@ private fun SettingSwitch(label: String, checked: Boolean, onCheckedChange: (Boo
 }
 
 @Composable
-private fun PulseCard(
+internal fun PulseCard(
     title: String? = null,
     modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null,
@@ -670,7 +670,7 @@ private fun PulseCard(
 }
 
 @Composable
-private fun InfoLine(label: String, value: String) {
+internal fun InfoLine(label: String, value: String) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Text(value.ifBlank { "—" }, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
