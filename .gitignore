@@ -6,3 +6,7 @@ Payload/
 *.xcodeproj/
 DerivedData/
 .swiftpm/
+android/.gradle/
+android/local.properties
+android/**/build/
+android/.idea/
